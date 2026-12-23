@@ -614,13 +614,12 @@ class SimulationPortfolioService:
 
     @staticmethod
     def _last_closed(market):
-        import exchange_calendars as xcals
         import pandas as pd
-        from src.core.trading_calendar import MARKET_EXCHANGE
+        from src.core.trading_calendar import MARKET_EXCHANGE, get_exchange_calendar
 
         if market == 'CRYPTO':
             return datetime.now(timezone.utc).date() - timedelta(days=1)
-        calendar = xcals.get_calendar(MARKET_EXCHANGE[market.lower()])
+        calendar = get_exchange_calendar(MARKET_EXCHANGE[market.lower()])
         now = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=20)
         session = calendar.date_to_session(now.date(), direction="previous")
         if calendar.session_close(session) > now:
@@ -631,9 +630,8 @@ class SimulationPortfolioService:
     def _sessions(market, first, end):
         if market == 'CRYPTO':
             return [(first + timedelta(days=i)).isoformat() for i in range(max(0, (end - first).days + 1))]
-        import exchange_calendars as xcals
-        from src.core.trading_calendar import MARKET_EXCHANGE
-        return [d.date().isoformat() for d in xcals.get_calendar(MARKET_EXCHANGE[market.lower()]).sessions_in_range(first, end)]
+        from src.core.trading_calendar import MARKET_EXCHANGE, get_exchange_calendar
+        return [d.date().isoformat() for d in get_exchange_calendar(MARKET_EXCHANGE[market.lower()]).sessions_in_range(first, end)]
 
     def _load(self, config, last, through=None):
         from data_provider import DataFetcherManager
@@ -643,12 +641,11 @@ class SimulationPortfolioService:
         start = date.fromisoformat(last or config["startDate"]) - timedelta(days=150)
         end = min(self._last_closed(config["market"]), date.fromisoformat(through)) if through else self._last_closed(config["market"])
         if config["endDate"] and config["market"] != "CRYPTO":
-            import exchange_calendars as xcals
-            from src.core.trading_calendar import MARKET_EXCHANGE
+            from src.core.trading_calendar import MARKET_EXCHANGE, get_exchange_calendar
 
             requested_end = min(end, date.fromisoformat(config["endDate"]))
             end = (
-                xcals.get_calendar(MARKET_EXCHANGE[config["market"].lower()])
+                get_exchange_calendar(MARKET_EXCHANGE[config["market"].lower()])
                 .date_to_session(requested_end, direction="previous")
                 .date()
             )

@@ -847,6 +847,8 @@ docker run -e SCHEDULE_ENABLED=true -e SCHEDULE_RUN_IMMEDIATELY=false ...
 - 交易日盘中或收盘前运行时，会以上一个已完成交易日作为复用目标；交易日收盘后运行时，当日数据已存在则可直接跳过，不存在则继续抓取
 - 覆盖方式：`TRADING_DAY_CHECK_ENABLED=false` 或 命令行 `--force-run`
 
+若上游 XSHG 的假期数据仍止于 2026 年，AIStock 使用同一日历入口为分析、行情完整性检查和 A 股模拟组合临时补齐 2027 年。临时日期依据[国务院办公厅 2027 年节假日通知](https://www.gov.cn/zhengce/content/202611/content_7085101.htm)推定，周末调休上班日仍按休市处理；截至 2026-12-23 尚未查到交易所正式全年休市公告。需按后续交易所公告核对；上游版本包含 2027 年数据后自动优先使用上游，不推定 2028 年及以后。模拟组合原有缺失行情保护不变。
+
 #### 市场阶段基线（Issue #1386 P0）
 
 P0 只新增内部市场阶段推断基线，不改变现有每日收盘报告、交易日跳过、断点续传、API、Web、Bot、Agent 或 GitHub Actions 默认行为。阶段推断用于后续 P1+ 的上下文契约准备；未安装 `exchange-calendars` 或日历异常时，阶段返回 `unknown`，但现有交易日判断和最新可复用交易日逻辑仍保持原来的 fail-open 行为。

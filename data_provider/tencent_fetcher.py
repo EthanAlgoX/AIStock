@@ -172,7 +172,8 @@ def _is_capped_history_incomplete(
 def _first_trading_date_on_or_after(start_date: datetime) -> datetime:
     if xcals is not None:
         try:
-            cal = xcals.get_calendar("XSHG")
+            from src.core.trading_calendar import get_exchange_calendar
+            cal = get_exchange_calendar("XSHG")
             session = cal.date_to_session(start_date.date(), direction="next")
             return datetime.combine(session.date(), datetime.min.time())
         except Exception:
