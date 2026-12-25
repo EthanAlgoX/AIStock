@@ -1,3 +1,4 @@
+import { isAxiosError } from "axios";
 import { UiLiteral } from '../components/i18n/UiLiteral';
 import { useUiLanguage } from "../contexts/UiLanguageContext";
 import {
@@ -11,7 +12,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { workspaceApi, type WorkspaceRun, type WorkspaceSkill, type WorkspaceTask } from "../api/workspace";
+import { workspaceApi, type WorkspaceRun, type WorkspaceSkill } from "../api/workspace";
 import { useWorkspaceRun } from "../hooks/useWorkspaceRun";
 import AgentCapabilityPanel from "../components/agent/AgentCapabilityPanel";
 import { StrategySkillPicker } from "../components/agent/ResearchStrategySelector";
@@ -91,7 +92,9 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
   const [skillsError, setSkillsError] = useState("");
   const [capabilities, setCapabilities] = useState<AgentCapabilityBindings>(EMPTY_AGENT_CAPABILITIES);
   const [saved, setSaved] = useState(false);
-  const savedTaskRef = useRef<WorkspaceTask | null>(null);
+  // Only a task created by this draft may be edited. A previous task can have live schedules.
+  const draftTask = useRef<{ id: string; version: number } | null>(null);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [taskLoading, setTaskLoading] = useState(true);
   const [taskError, setTaskError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -111,8 +114,8 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
     setTaskError("");
     setSkillsLoading(true);
     setSkillsError("");
-    void Promise.allSettled([workspaceApi.getCapabilities(), workspaceApi.listTasks("trading"), incomingSource ? workspaceApi.getRun(incomingSource) : Promise.resolve(null)])
-      .then(([catalogResult, tasksResult, sourceResult]) => {
+    void Promise.allSettled([workspaceApi.getCapabilities(), workspaceApi.listTasks("trading")])
+      .then(([catalogResult, tasksResult]) => {
         if (!active) return;
         const catalog = catalogResult.status === "fulfilled" ? catalogResult.value : null;
         if (catalog) setSkills(catalog.skills.filter((skill) => skill.enabled));
@@ -121,16 +124,13 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
           setTaskError("交易提案任务读取失败，请重试。");
           return;
         }
-        const source = sourceResult.status === "fulfilled" ? sourceResult.value : null;
-        const validSource = source?.id === incomingSource && source.kind === "screening" && source.status === "completed" && ["CN", "HK", "US"].includes(source.taskSnapshot.market) ? source : null;
-        if (incomingSource && !validSource) setSourceError("来源报告读取失败，不能引用该报告。");
-        if (validSource) setSelectedSource(validSource);
         const task = tasksResult.value[0];
-        savedTaskRef.current = task ?? null;
+        draftTask.current = null;
+        setSaveConflict(false);
         setSaved(false);
         if (!task) {
           if (catalog) setCapabilities(catalog.defaults.trading);
-          if (validSource) setDraft({...DEFAULT_DRAFT, sourceRunId:validSource.id, market:validSource.taskSnapshot.market as MarketId});
+          if (incomingSource) setDraft({ ...DEFAULT_DRAFT, sourceRunId: incomingSource });
           return;
         }
         const config = task.config || {};
@@ -143,8 +143,9 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
           name: task.name,
           objective: task.objective,
           market: (["CN", "HK", "US"].includes(task.market) ? task.market : "CN") as MarketId,
-          universeMode: String(task.subject?.universeMode || "screening") as TradingStrategyDraft["universeMode"],
-          sourceRunId: String(task.subject?.sourceRunId || ""),
+          // Never fall back to a previous watchlist or report when a linked source is missing.
+          universeMode: incomingSource ? "screening" : String(task.subject?.universeMode || "screening") as TradingStrategyDraft["universeMode"],
+          sourceRunId: incomingSource || String(task.subject?.sourceRunId || ""),
           cadence: String(config.cadence || "15m") as TradingStrategyDraft["cadence"],
           evaluationWindow: String(config.evaluationWindow || "30d") as TradingStrategyDraft["evaluationWindow"],
           initialCapital: String(config.initialCapital ?? "1000000"),
@@ -152,7 +153,6 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
           maxPositionPercent: String(risk.maxPositionPercent ?? "15"),
           maxDailyLossPercent: String(risk.maxDailyLossPercent ?? "3"),
           requireApproval: risk.requireApproval !== false,
-          ...(validSource ? {universeMode:"screening",sourceRunId:validSource.id,market:validSource.taskSnapshot.market as MarketId} as const : {}),
         });
       })
       .finally(() => {
@@ -167,17 +167,23 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
   useEffect(() => {
     let active = true;
     if (!draft.sourceRunId) { setSelectedSource(null); return; }
-    const listed = sources.find(run => run.id === draft.sourceRunId);
+    const listed = sources.find(run => run.id === draft.sourceRunId && run.taskSnapshot.market === draft.market);
     if (listed) { setSelectedSource(listed); setSourceError(""); return; }
     setSelectedSource(null);
     setSourceError("");
     void workspaceApi.getRun(draft.sourceRunId).then(run => {
       if (!active) return;
-      if (run.id === draft.sourceRunId && run.kind === "screening" && run.status === "completed" && run.taskSnapshot.market === draft.market) setSelectedSource(run);
-      else setSourceError("来源报告读取失败，不能引用该报告。");
+      const market = MARKETS.find(item => item.id === run.taskSnapshot.market)?.id;
+      if (run.id !== draft.sourceRunId || run.kind !== "screening" || run.status !== "completed"
+        || !market || (market !== draft.market && run.id !== incomingSource)) {
+        setSourceError("来源报告读取失败，不能引用该报告。");
+        return;
+      }
+      if (market !== draft.market) setDraft(current => ({ ...current, market }));
+      setSelectedSource(run);
     }).catch(() => { if (active) setSourceError("来源报告读取失败，不能引用该报告。"); });
     return () => {active=false;};
-  }, [draft.sourceRunId, draft.market, sources, readRevision]);
+  }, [draft.sourceRunId, draft.market, sources, readRevision, incomingSource]);
 
   const capabilityCount = countAgentCapabilities(capabilities);
   const sourceReady = selectedSource?.id === draft.sourceRunId && selectedSource?.status === "completed" && selectedSource.taskSnapshot.market === draft.market;
@@ -224,15 +230,30 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
       capabilities,
     } as const;
     try {
-      const task = savedTaskRef.current
-        ? await workspaceApi.updateTask(savedTaskRef.current.id, payload)
+      const previous = draftTask.current;
+      const task = previous
+        ? await workspaceApi.updateTask(previous.id, {
+            ...payload, expectedVersion: previous.version, requireUnscheduled: true,
+          })
         : await workspaceApi.createTask({ kind: "trading", ...payload });
-      savedTaskRef.current = task;
+      draftTask.current = { id: task.id, version: task.version };
+      setSaveConflict(false);
       setSaved(revision === draftRevision.current);
       setRuntimeError("");
       return task;
-    } catch {
-      setRuntimeError("交易策略保存失败，请检查能力配置。 ");
+    } catch (error) {
+      const response = isAxiosError<{ detail?: { code?: string }; code?: string }>(error) ? error.response : undefined;
+      const code = response?.data?.detail?.code ?? response?.data?.code;
+      setSaved(false);
+      if (response?.status === 409 && (code === "task_version_conflict" || code === "task_scheduled")) {
+        draftTask.current = null;
+        setSaveConflict(true);
+        setRuntimeError(code === "task_scheduled"
+          ? "此策略已关联定时计划。请将当前配置另存为新任务。"
+          : "此策略已在其他页面更新。请将当前配置另存为新任务。");
+      } else {
+        setRuntimeError("交易策略保存失败，请检查能力配置。 ");
+      }
       return null;
     } finally {
       savingRef.current = false;
@@ -241,18 +262,22 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
   };
 
   const startRun = async () => {
-    if (!strategyReady || busy || savingRef.current) return;
+    if (!strategyReady || busy || savingRef.current || saveConflict) return;
+    // A rejected save never launched a run. Keep the draft editable and do
+    // not reconcile it with an unrelated run from the ledger.
+    const task = await saveDraft();
+    if (!task) return;
     await submitRun(async () => {
-      const task = await saveDraft();
-      if (!task) throw new Error("交易策略未保存");
       const run = await workspaceApi.runTask(task.id);
+      draftTask.current = null;
+      setSaved(false);
       if (mountedRef.current) onRunStarted(run);
       return run;
     }, "模拟运行启动未确认，请检查主 Agent 状态和运行记录。");
   };
 
   const scheduleStrategy = async () => {
-    if (!strategyReady || busy || savingRef.current) return;
+    if (!strategyReady || busy || savingRef.current || saveConflict) return;
     const task = await saveDraft();
     if (!task) return;
     const intervalMinutes = draft.cadence === "5m" ? "5" : draft.cadence === "15m" ? "15" : draft.cadence === "1h" ? "60" : "15";
@@ -318,7 +343,7 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
           <div className="overflow-hidden rounded-[14px] border border-border bg-card shadow-soft-card">
             <section className="border-b border-border/70 px-5 py-5 sm:px-6" aria-labelledby="trading-definition-heading">
               <h2 id="trading-definition-heading" className="text-base font-semibold text-foreground">{tx("策略定义")}</h2>
-              <p className="mt-1 text-sm text-secondary-text">{tx("这里保存策略目标与适用范围，不上传代码包。")}</p>
+              <p className="mt-1 text-sm text-secondary-text">{tx("最近的配置仅用于预填。首次保存会新建策略，已有策略和定时计划保持不变。")}</p>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
                 <label className="text-sm font-medium text-foreground">{tx("策略名称")}<input value={draft.name} onChange={(event) => updateDraft("name", event.target.value)} placeholder={tx("例如：高质量趋势跟踪")} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary" /></label>
                 <label className="text-sm font-medium text-foreground">{tx("候选范围")}<select value={draft.universeMode} onChange={(event) => updateDraft("universeMode", event.target.value as TradingStrategyDraft["universeMode"])} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary"><option value="screening">{tx("指定选股结果")}</option><option value="watchlist">{tx("我的自选股")}</option><option value="portfolio">{tx("持仓管理中的现有持仓")}</option></select></label>
@@ -370,7 +395,17 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
               </div>
               <div className="mt-5 flex flex-col gap-3 border-t border-border/70 pt-5 sm:flex-row sm:items-center sm:justify-between">
                 <p className="flex items-start gap-2 text-xs leading-5 text-muted-text"><Database className="mt-0.5 h-3.5 w-3.5 shrink-0" />{tx("策略定义和能力绑定会保存到后端；每次模拟运行都会冻结独立快照。")}</p>
-                <div className="flex flex-wrap gap-2"><button type="button" disabled={!strategyReady || saving || busy} className="btn-secondary inline-flex items-center gap-2 disabled:opacity-45" onClick={() => void saveDraft()}><Save className="h-4 w-4" />{tx("保存交易策略")}</button><button type="button" disabled={!strategyReady || saving || busy} className="btn-secondary inline-flex items-center gap-2 disabled:cursor-not-allowed disabled:opacity-45" onClick={() => void scheduleStrategy()}><CalendarClock className="h-4 w-4" />{tx("创建定时计划")}</button><button type="button" disabled={!strategyReady || saving || busy} className="btn-primary inline-flex items-center gap-2 disabled:cursor-not-allowed disabled:opacity-45" onClick={() => void startRun()}><Play className="h-4 w-4" />{restoring ? tx("恢复运行状态…") : submitting ? tx("正在提交…") : tx("生成交易提案")}</button></div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={!strategyReady || saving || busy} className="btn-secondary inline-flex items-center gap-2 disabled:opacity-45" onClick={() => void saveDraft()}>
+                    <Save className="h-4 w-4" />{tx(saveConflict ? "另存为新任务" : "保存交易策略")}
+                  </button>
+                  <button type="button" disabled={!strategyReady || saving || busy || saveConflict} className="btn-secondary inline-flex items-center gap-2 disabled:cursor-not-allowed disabled:opacity-45" onClick={() => void scheduleStrategy()}>
+                    <CalendarClock className="h-4 w-4" />{tx("创建定时计划")}
+                  </button>
+                  <button type="button" disabled={!strategyReady || saving || busy || saveConflict} className="btn-primary inline-flex items-center gap-2 disabled:cursor-not-allowed disabled:opacity-45" onClick={() => void startRun()}>
+                    <Play className="h-4 w-4" />{restoring ? tx("恢复运行状态…") : submitting ? tx("正在提交…") : tx("生成交易提案")}
+                  </button>
+                </div>
               </div>
               {saved ? <p role="status" className="mt-3 text-xs font-medium text-success">{tx("交易策略已保存到后端工作区。")}</p> : null}
             </section>
@@ -378,7 +413,7 @@ export default function TradingTaskSetupPage({ onRunStarted }: { onRunStarted: (
 
           {taskError && <p role="alert" className="flex items-center gap-3 text-sm text-danger">{tx(taskError)}<button className="btn-secondary" onClick={() => setTaskReadRevision(value => value + 1)}>{tx("重试")}</button></p>}
           {draft.universeMode === "screening" && (sourceError || sourcesError) && <p role="alert" className="flex items-center gap-3 text-sm text-danger">{tx(sourceError || sourcesError)}<button className="btn-secondary" onClick={() => setReadRevision(value => value + 1)}>{tx("重试")}</button></p>}
-          {runError || runtimeError ? <p role="alert" className="text-sm text-danger">{runError || runtimeError}</p> : null}
+          {runError || runtimeError ? <p role="alert" className="text-sm text-danger">{tx(runtimeError || runError)}</p> : null}
         </div>
 
       </div>

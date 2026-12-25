@@ -15,9 +15,26 @@ export type WorkspaceTaskKind = "research" | "screening" | "trading" | "expert_r
 export type WorkspaceTask = { id:string; kind:WorkspaceTaskKind; name:string; market:"CN"|"HK"|"US"|"TW"|"JP"|"KR"|"GB"|"CA"|"AU"|"IN"|"DE"|"FR"|"CRYPTO"|"GLOBAL"; objective:string; subject:Record<string,unknown>; config:Record<string,unknown>; capabilities:AgentCapabilityBindings; version:number; enabled:boolean; createdAt:string; updatedAt:string };
 export type WorkspaceArtifact = { id:string; type:string; title:string; content:unknown; text?:string|null; version:number; createdAt:string };
 export type WorkspaceRun = { usage?: { calls:number; tokens:number; estimatedTokens:number; recorded:boolean; note:string }; cancelRequested?:boolean; primaryReportRunId?:string; relatedRunIds?:string[]; reportTitle?:string; outcome?:{status:"pending"|"produced"|"empty"|"proposal"|"partial"|"blocked"|"unverified"|"failed"|"cancelled";message:string}; id:string; taskId:string; kind:WorkspaceTaskKind; status:"queued"|"running"|"completed"|"failed"|"cancelled"; triggerType:string; dataSnapshotId:string; taskSnapshot:WorkspaceTask; resultSummary?:Record<string,unknown>|null; errorCode?:string|null; errorMessage?:string|null; startedAt?:string|null; completedAt?:string|null; createdAt:string; updatedAt:string; artifacts:WorkspaceArtifact[]; dataSnapshot?:{id:string;asOf:string;sourceIds:string[];sourceVersions:Record<string,unknown>;quality:Record<string,unknown>}|null };
-export type WorkspaceSchedule = { id:string; taskId:string; name:string; scheduleMode:"daily"|"interval"; runAt?:string|null; intervalDays?:number; intervalMinutes?:number|null; timezone:string; enabled:boolean; nextRunAt:string; lastRunAt?:string|null; lastRunId?:string|null; createdAt:string; updatedAt:string };
+export type ScheduleDispatch = {
+  dueAt: string;
+  status: "claimed" | "retrying" | "launched" | "skipped" | "failed" | "interrupted";
+  attempts: number;
+  runId: string | null;
+  retryAt: string | null;
+  errorCode: string | null;
+  message: string | null;
+};
+export type WorkspaceSchedule = { lastDispatch?: ScheduleDispatch | null; id:string; taskId:string; name:string; scheduleMode:"daily"|"interval"; runAt?:string|null; intervalDays?:number; intervalMinutes?:number|null; timezone:string; enabled:boolean; nextRunAt:string; lastRunAt?:string|null; lastRunId?:string|null; createdAt:string; updatedAt:string };
 export type MarketDashboardWidgetId = "overview"|"macro"|"indices"|"breadth"|"sectors"|"news"|"subscriptions";
-export type MarketArtifactSummary = { text:string; risks:string[]; confidence?:number|null };
+export type MarketArtifactSummary = {
+  text?: string | null;
+  risks?: string[] | null;
+  confidence?: number | null;
+  candidateCount?: number | null;
+  asOf?: string | null;
+  scannedCount?: number | null;
+  universeSize?: number | null;
+};
 export type MarketSubscription = {
   id:string;
   taskId:string;
@@ -27,7 +44,7 @@ export type MarketSubscription = {
   position:number;
   task:WorkspaceTask|null;
   latestRun:{id:string;status:WorkspaceRun["status"];errorCode?:string|null;errorMessage?:string|null;startedAt?:string|null;completedAt?:string|null;createdAt:string}|null;
-  latestArtifact:{id:string;runId:string;type:string;title:string;summary:MarketArtifactSummary;createdAt:string;dataSnapshotId?:string|null}|null;
+  latestArtifact:{id:string;runId:string;type:string;title:string;summary?:MarketArtifactSummary|null;createdAt:string;dataSnapshotId?:string|null}|null;
   schedules:WorkspaceSchedule[];
   createdAt:string;
   updatedAt:string;
@@ -75,7 +92,7 @@ export const workspaceApi = {
   async updateExpertTeam(id:number,payload:Partial<WorkspaceExpertTeam>) { const { data } = await apiClient.patch<WorkspaceExpertTeam>(`${root}/expert-teams/${id}`,payload); return data; },
   async deleteExpertTeam(id:number) { await apiClient.delete(`${root}/expert-teams/${id}`); },
   async createTask(payload:{kind:WorkspaceTaskKind;name:string;market:WorkspaceTask["market"];objective:string;subject?:Record<string,unknown>;config?:Record<string,unknown>;capabilities:AgentCapabilityBindings;enabled?:boolean}) { const { data } = await apiClient.post<WorkspaceTask>(`${root}/tasks`,payload); return data; },
-  async updateTask(id:string,payload:Partial<WorkspaceTask>) { const { data } = await apiClient.patch<WorkspaceTask>(`${root}/tasks/${id}`,payload); return data; },
+  async updateTask(id:string,payload:Partial<WorkspaceTask> & {expectedVersion?:number; requireUnscheduled?:boolean}) { const { data } = await apiClient.patch<WorkspaceTask>(`${root}/tasks/${id}`,payload); return data; },
   async listTasks(kind?:WorkspaceTaskKind) { const { data } = await apiClient.get<WorkspaceTask[]>(`${root}/tasks`,{params:{kind}}); return data; },
   async deleteTask(id:string) { await apiClient.delete(`${root}/tasks/${id}`); },
   async runTask(id:string) { const { data } = await apiClient.post<WorkspaceRun>(`${root}/tasks/${id}/runs`,{triggerType:"manual"}); return data; },

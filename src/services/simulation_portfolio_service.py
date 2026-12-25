@@ -25,12 +25,16 @@ from src.storage import (
     SimulationEquitySnapshotRecord,
     utc_naive_now,
 )
-from src.services.simulation_portfolio_engine import TEMPLATES, BENCHMARKS, GRID_RULE_VERSION, metrics, step
+from src.services.simulation_portfolio_engine import (
+    TEMPLATES, BENCHMARKS, GRID_RULE_VERSION, historical_review, metrics, step,
+)
 from src.services.jev_decision_service import JevInputBudgetExceeded
 from src.workspace_scope import ThreadPoolExecutor
 
 _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="paper-portfolio")
 _LOG = logging.getLogger(__name__)
+_HISTORY_PADDING = timedelta(days=150)
+_CALENDAR_ERRORS = (ValueError, KeyError, ImportError, NameError, RuntimeError)
 
 
 def _evaluation_record(config, runs, days, status):
@@ -146,16 +150,17 @@ class SimulationPortfolioService:
             benchmark=BENCHMARKS[market][0],
             benchmarkName=BENCHMARKS[market][1],
         )
-        if config["mode"] == "paper":
-            from zoneinfo import ZoneInfo
-            from src.core.trading_calendar import MARKET_TIMEZONE
+        from zoneinfo import ZoneInfo
+        from src.core.trading_calendar import MARKET_TIMEZONE
 
-            config["startDate"] = datetime.now(ZoneInfo("UTC" if market == "CRYPTO" else MARKET_TIMEZONE[market.lower()])).date().isoformat()
+        market_today = datetime.now(ZoneInfo(MARKET_TIMEZONE[market.lower()])).date()
+        if config["mode"] == "paper":
+            config["startDate"] = market_today.isoformat()
             config["endDate"] = None
         elif (
             not config.get("startDate")
             or not config.get("endDate")
-            or not date.fromisoformat(config["startDate"]) < date.fromisoformat(config["endDate"]) <= date.today()
+            or not date.fromisoformat(config["startDate"]) < date.fromisoformat(config["endDate"]) <= market_today
         ):
             raise ValueError("回测日期必须为过去的有效区间")
         if (
@@ -388,15 +393,34 @@ class SimulationPortfolioService:
             return [summarize(dict(self._item(row), currency=BENCHMARKS[json.loads(row.config_json)['market']][2]),
                               histories.get(row.strategy_version_id, [])) for row in rows]
 
-    @staticmethod
-    def _item(row):
+    @classmethod
+    def _effective_status(cls, row, config):
+        """Correct legacy truncated backtests on read without changing the ledger."""
+        if row.mode != 'backtest' or row.status != 'completed':
+            return row.status
+        end = config.get('endDate')
+        if not row.last_date or not end:
+            return 'ready'
+        if row.last_date == end:
+            return 'completed'
+        try:
+            last, requested = date.fromisoformat(row.last_date), date.fromisoformat(end)
+            if last < requested and not cls._sessions(config['market'], last + timedelta(days=1), requested):
+                return 'completed'  # Only non-trading days remain.
+        except _CALENDAR_ERRORS:
+            # If an exchange calendar is unavailable, do not certify completion.
+            _LOG.debug("Cannot verify the final session for portfolio %s", row.id, exc_info=True)
+        return 'ready'
+
+    @classmethod
+    def _item(cls, row):
         config = json.loads(row.config_json)
         return dict(
             id=row.id,
             definitionId=config.get("definitionId"),
             name=config["name"],
             mode=row.mode,
-            status=row.status,
+            status=cls._effective_status(row, config),
             market=config["market"],
             template=config["template"],
             lastDate=row.last_date,
@@ -409,6 +433,27 @@ class SimulationPortfolioService:
                         timezone='UTC' if config['market'] == 'CRYPTO' else 'market',
                         granularity='trading_day'),
         )
+
+    def _backtest_progress(self, item):
+        """Explain what can be booked next without changing the saved run."""
+        if item['status'] == 'completed':
+            return dict(expectedLastDate=item['lastDate'], pendingReason=None)
+        config = item['config']
+        expected, reason = None, None
+        try:
+            sessions = self._sessions(config['market'], date.fromisoformat(config['startDate']),
+                                      date.fromisoformat(config['endDate']))
+            if not sessions:
+                return dict(expectedLastDate=None, pendingReason='no_sessions')
+            expected = sessions[-1]
+            if item['status'] == 'ready' and not item['error'] and not item['busy']:
+                next_day = next((day for day in sessions if day > (item['lastDate'] or '')), None)
+                if next_day:
+                    closed = self._last_closed(config['market']).isoformat()
+                    reason = 'awaiting_market_close' if next_day > closed else 'remaining_sessions'
+        except _CALENDAR_ERRORS:
+            reason = 'calendar_unavailable'
+        return dict(expectedLastDate=expected, pendingReason=reason)
 
     def detail(self, portfolio_id):
         with self.db.get_session() as session:
@@ -427,8 +472,11 @@ class SimulationPortfolioService:
             ).all()
             days = [json.loads(r.result_snapshot_json) for r in runs if r.status == "completed"]
             result["days"] = days
+            result["historicalReview"] = historical_review(days)
             completed_runs = [r for r in runs if r.status == "completed"]
-            result["evaluation"] = _evaluation_record(result["config"], completed_runs, days, row.status)
+            result["evaluation"] = _evaluation_record(result["config"], completed_runs, days, result["status"])
+            if row.mode == 'backtest':
+                result["evaluation"].update(self._backtest_progress(result))
             from src.storage import SimulationTradingCallRecord
             calls = session.scalars(select(SimulationTradingCallRecord).where(
                 SimulationTradingCallRecord.portfolio_id == portfolio_id
@@ -476,7 +524,8 @@ class SimulationPortfolioService:
                     .order_by(SimulationRunRecord.id)
                 ).all()
                 other_days = [json.loads(run.result_snapshot_json) for run in other_runs]
-                other_evaluation = _evaluation_record(other_config, other_runs, other_days, other.status)
+                other_evaluation = _evaluation_record(
+                    other_config, other_runs, other_days, self._effective_status(other, other_config))
                 result["comparisons"].append(
                     dict(
                         id=other.id,
@@ -638,7 +687,7 @@ class SimulationPortfolioService:
         import pandas as pd
 
         fetcher = self.fetcher or DataFetcherManager()
-        start = date.fromisoformat(last or config["startDate"]) - timedelta(days=150)
+        start = date.fromisoformat(last or config["startDate"]) - _HISTORY_PADDING
         end = min(self._last_closed(config["market"]), date.fromisoformat(through)) if through else self._last_closed(config["market"])
         if config["endDate"] and config["market"] != "CRYPTO":
             from src.core.trading_calendar import MARKET_EXCHANGE, get_exchange_calendar
@@ -681,6 +730,18 @@ class SimulationPortfolioService:
         if expected - {r["date"] for r in data[config["benchmark"]]}:
             raise ValueError("基准交易日行情不完整，未继续记账")
         return data, sources, end
+
+    def _prefetch_replay(self, config, last, batch):
+        """A failed batch must not prevent earlier valid days from being committed."""
+        if (len(batch) < 2 or config['mode'] != 'backtest'
+                or config.get('universeHistory', 'frozen') != 'frozen'):
+            return None
+        from data_provider.base import DataFetchError
+        try:
+            return self._load(config, last, through=batch[-1])
+        except (DataFetchError, ValueError, OSError, RuntimeError):
+            _LOG.debug("Replay prefetch failed; loading each session separately", exc_info=True)
+            return None
 
     def _persist_day(self, session, row, state, output, day, histories, baseline, sources):
         period = execution_sessions.ensure(session, row)
@@ -763,16 +824,25 @@ class SimulationPortfolioService:
         from src.services.member_service import recheck_member
 
         agent = self.agent or TradingAgentService(self.db)
-        end = self._last_closed(config['market'])
-        if config.get('endDate'):
-            end = min(end, date.fromisoformat(config['endDate']))
-        first = max(date.fromisoformat(config['startDate']), date.fromisoformat(last) + timedelta(days=1) if last else date.fromisoformat(config['startDate']))
-        if first > end:
-            return 0
-        dates = self._sessions(config['market'], first, end)
-        crypto_data = self._load(config, last, through=end.isoformat()) if config['market'] == 'CRYPTO' else None
+        closed = self._last_closed(config['market'])
+        start = date.fromisoformat(config['startDate'])
+        first = max(start, date.fromisoformat(last) + timedelta(days=1)) if last else start
+        final_session = None
+        if config['mode'] == 'backtest':
+            # The requested final session may still be open. Weekend/holiday
+            # endpoints, however, are satisfied by the preceding session.
+            requested = self._sessions(config['market'], start, date.fromisoformat(config['endDate']))
+            if not requested:
+                raise ValueError('回测区间不包含交易日，请调整起止日期。')
+            final_session = requested[-1]
+            first_day, closed_day = first.isoformat(), closed.isoformat()
+            dates = [day for day in requested if first_day <= day <= closed_day]
+        else:
+            dates = self._sessions(config['market'], first, closed) if first <= closed else []
+        batch = dates[:20]
+        batch_data = None
         remaining, processed = config.get('runTokenBudget', 100000), 0
-        for day in dates[:20]:
+        for day in batch:
             recheck_member()
             with self.db.get_session() as session:
                 row = session.get(SimulationPortfolioRunRecord, portfolio_id)
@@ -802,9 +872,17 @@ class SimulationPortfolioService:
             pending_codes = (previous.get('pending') or {}).get('selected', [])
             symbols = list(dict.fromkeys(candidates + list(previous.get('positions', {})) + pending_codes))
             daily_config = dict(config, symbols=symbols)
-            if crypto_data is not None:
-                all_data, sources, _ = crypto_data
-                data = {code: [r for r in rows if r['date'] <= day] for code, rows in all_data.items()}
+            if day == batch[0]:
+                if config['market'] == 'CRYPTO':
+                    batch_data = self._load(config, last, through=dates[-1])
+                else:
+                    batch_data = self._prefetch_replay(daily_config, previous_date, batch)
+            if batch_data is not None:
+                all_data, sources, _ = batch_data
+                # Match the moving lower bound of a daily fetch, even for sparse
+                # listings. Only the prefix through this session may reach a decision.
+                lower = (date.fromisoformat(previous_date or config['startDate']) - _HISTORY_PADDING).isoformat()
+                data = {code: [r for r in rows if lower <= r['date'] <= day] for code, rows in all_data.items()}
             else:
                 data, sources, _ = self._load(daily_config, previous_date, through=day)
             history_size = max(21, config.get('cryptoLookbackDays', 30)) if config['market'] == 'CRYPTO' else 21
@@ -827,7 +905,11 @@ class SimulationPortfolioService:
                         break
                     raise
                 remaining -= usage['tokens']
+                ceilings = {code: position['quantity'] for code, position in state['positions'].items()
+                            if code not in candidates}
+                output['maxQuantities'] = ceilings
                 state['pending'] = dict(date=day, selected=[o['code'] for o in opinions if o['targetWeight'] > 0],
+                                        reduceOnly=list(ceilings), maxQuantities=ceilings,
                                         weights={o['code']: o['targetWeight'] for o in opinions},
                                         reasons={o['code']: o['reason'] for o in opinions},
                                         evidence={o['code']: dict(opinion=o, usage=usage,
@@ -863,12 +945,12 @@ class SimulationPortfolioService:
             processed += 1
             if remaining < 10000:
                 break
-        if config['mode'] == 'backtest':
+        if final_session is not None:
             with self.db.session_scope() as session:
                 self._claim_day(session, portfolio_id, token)
                 row = session.get(SimulationPortfolioRunRecord, portfolio_id)
                 if row.lease_token == token:
-                    row.status = 'completed' if dates and row.last_date == dates[-1] else 'ready'
+                    row.status = 'completed' if row.last_date == final_session else 'ready'
         return processed
 
     def execute(self, portfolio_id, token, automatic=False):
@@ -883,8 +965,7 @@ class SimulationPortfolioService:
                     raise PortfolioCancelled()
                 config, last = json.loads(row.config_json), row.last_date
             from src.services.workspace_service import WorkspaceService
-            from src.services.workspace_external_runs import begin
-            from src.storage import WorkspaceRunRecord
+            from src.services.workspace_external_runs import begin, try_start
 
             workspace = WorkspaceService(self.db)
             audit_id = begin(
@@ -898,12 +979,13 @@ class SimulationPortfolioService:
             )
             with self.db.session_scope() as session:
                 self._claim_day(session, portfolio_id, token)
+                if not try_start(session, audit_id):
+                    audit_id = None  # Do not finalize another worker's Run.
+                    raise PortfolioCancelled()
                 portfolio = session.get(SimulationPortfolioRunRecord, portfolio_id)
                 period = execution_sessions.ensure(session, portfolio)
                 execution_sessions.link(session, period.id, 'batch', audit_id)
                 period_context = execution_sessions.current_execution_session.set(period.id)
-                audit = session.get(WorkspaceRunRecord, audit_id)
-                audit.status, audit.started_at = "running", utc_naive_now()
             from src.services.member_service import recheck_member
 
             recheck_member()
@@ -970,7 +1052,10 @@ class SimulationPortfolioService:
                             audit_id,
                             "PortfolioUpdate",
                             "策略账户更新",
-                            {"portfolioId": portfolio_id, "processedDays": processed, "engineVersion": 1, "decisionEngine": config.get("engine", "rule")},
+                            {"portfolioId": portfolio_id, "processedDays": processed, "engineVersion": 1,
+                             "decisionEngine": config.get("engine", "rule"),
+                             "decisionBackend": config.get("decisionBackend") or
+                             ("llm" if config.get("engine") == "agent" else "rules")},
                             text=f"策略账户 #{portfolio_id} 检查完成，本次新增 {processed} 个交易日记录。请在交易推演查看净值、持仓与逐日买卖。",
                         )
                     workspace._finish_run(audit_id, "cancelled" if cancelled else "failed" if failure else "completed", error_message=failure)

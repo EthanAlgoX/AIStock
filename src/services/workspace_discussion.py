@@ -106,12 +106,17 @@ def freeze_discussion(service, task):
         expert.pop("avatar", None)
         profile = config.get("expertCapabilities", {}).get(str(expert_id), {})
         capabilities = {**bindings, **profile, "expertIds": [], "expertTeamIds": []}
-        skills, instructions = service.resolve_skill_selection(capabilities["skillIds"])
+        skills, instructions = service._run_skills(task, capabilities["skillIds"])
         members.append({"expert": expert, "capabilities": capabilities,
                         "skills": skills, "skillInstructions": instructions})
     if config.get("parentDiscussionRunId") and not config.get("reconfigureDiscussion"):
         parent = service.get_run(config["parentDiscussionRunId"])
         members = deepcopy(parent["taskSnapshot"]["discussionSnapshot"]["members"])
+        # Follow-ups inherit the exact instructions embedded in the original
+        # members. Do not attribute their work to a newly edited Skill.
+        previous = parent["taskSnapshot"]
+        task["capabilitySnapshot"]["skills"] = deepcopy(previous.get("capabilitySnapshot", {}).get("skills", []))
+        task["runContext"]["methodSnapshot"] = deepcopy(previous.get("runContext", {}).get("methodSnapshot"))
     references = []
     for key in ("sourceRunId", "parentDiscussionRunId"):
         if not config.get(key):

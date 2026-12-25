@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { workspaceApi, type WorkspaceRun, type WorkspaceTaskKind } from "../api/workspace";
 import { getParsedApiError } from "../api/error";
+import { isExternalPortfolioRun } from "../utils/workspaceOutcome";
 
 type RunState = {
   run: WorkspaceRun | null;
@@ -44,11 +45,15 @@ export const useWorkspaceRunStore = create<{
       try {
         let id = before.run?.id;
         if (!id) {
-          const runs = (await workspaceApi.listRuns(kind)).filter((run) => run.triggerType === "manual");
+          const runs = (await workspaceApi.listRuns(kind)).filter((run) =>
+            run.triggerType === "manual" && !isExternalPortfolioRun(run)
+          );
           id = (runs.find(isRunActive) ?? runs[0])?.id;
         }
         const run = id ? await workspaceApi.getRun(id) : null;
-        if (read(kind).revision === revision) patch(kind, { run, restoring: false, error: "" });
+        if (read(kind).revision === revision) patch(kind, {
+          run: run && isExternalPortfolioRun(run) ? null : run, restoring: false, error: "",
+        });
       } catch (error) {
         if (read(kind).revision === revision) patch(kind, {
           ...(getParsedApiError(error).status === 404 ? { run: null, restoring: true } : {}),
@@ -75,7 +80,7 @@ export const useWorkspaceRunStore = create<{
     },
     cancel: async (kind) => {
       const run = read(kind).run;
-      if (!isRunActive(run) || !run) return;
+      if (!isRunActive(run) || !run || isExternalPortfolioRun(run)) return;
       try {
         await workspaceApi.cancelRun(run.id);
         if (read(kind).run?.id !== run.id) return;

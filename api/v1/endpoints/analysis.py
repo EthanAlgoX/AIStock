@@ -21,6 +21,7 @@ import copy
 import json
 import logging
 import re
+import threading
 import uuid
 from src.utils.market_review_region import MarketSnapshotRegion, MARKET_REVIEW_REGION_SET
 from datetime import datetime
@@ -177,7 +178,8 @@ def _run_market_review_background(
             }
         return {"result": report, "region": effective_region}
     finally:
-        _release_market_review_lock(lock_token)
+        if lock_token is not None:
+            _release_market_review_lock(lock_token)
 
 
 def _coalesce_text(*values: Any) -> Optional[str]:
@@ -611,6 +613,16 @@ def trigger_market_review(
     if lock_token is None:
         raise api_error(409, "duplicate_market_review", "大盘复盘正在执行中，请稍后再试")
 
+    ownership = threading.Lock()
+
+    def take_lock_token():
+        # Exactly one path owns cleanup, including a submission that failed
+        # after its callback had already started.
+        nonlocal lock_token
+        with ownership:
+            token, lock_token = lock_token, None
+            return token
+
     try:
         task_id = uuid.uuid4().hex
         logger.info(
@@ -625,14 +637,23 @@ def trigger_market_review(
         workspace = WorkspaceService()
         begin(workspace, 'market_analysis', '大盘复盘', effective_region.upper() if effective_region in MARKET_REVIEW_REGION_SET else 'GLOBAL', {}, {},
               run_id=task_id, trigger='market_review')
+
+        def run_review():
+            # The queue callback owns the lock even when the ledger rejects
+            # the launch before _run_market_review_background can start.
+            token = take_lock_token()
+            if token is None:
+                raise RuntimeError("大盘复盘任务已处理。")
+            try:
+                return execute(workspace, task_id, lambda: _run_market_review_background(
+                    request.send_notification, effective_region=effective_region,
+                    config=runtime_config, query_id=task_id,
+                ), "MarketAnalysisReport")
+            finally:
+                _release_market_review_lock(token)
+
         task = get_task_queue().submit_background_task(
-            lambda: execute(workspace, task_id, lambda: _run_market_review_background(
-                request.send_notification,
-                effective_region=effective_region,
-                lock_token=lock_token,
-                config=runtime_config,
-                query_id=task_id,
-            ), "MarketAnalysisReport"),
+            run_review,
             stock_code="market_review",
             stock_name="大盘复盘",
             message="大盘复盘任务已提交",
@@ -640,9 +661,13 @@ def trigger_market_review(
             region=effective_region,
         )
     except Exception:
-        if 'workspace' in locals():
-            workspace._finish_run(task_id, 'failed', error_code='queue_unavailable', error_message='大盘复盘未能提交到执行队列。')
-        _release_market_review_lock(lock_token)
+        token = take_lock_token()
+        if token is not None:
+            try:
+                if 'workspace' in locals():
+                    workspace._finish_run(task_id, 'failed', error_code='queue_unavailable', error_message='大盘复盘未能提交到执行队列。')
+            finally:
+                _release_market_review_lock(token)
         raise
 
     return MarketReviewAccepted(

@@ -49,21 +49,12 @@ def history(workspace, *, kind=None, status=None, query=None, stock=None, market
             func.upper(func.json_extract(Artifact.content_json, '$.symbol')).in_(aliases)).exists())
         filters.append(or_(*expressions))
     with workspace.db.get_session() as session:
-        total = session.scalar(select(func.count()).select_from(Run).where(*filters))
         counts = dict(session.execute(select(Run.status, func.count()).where(*filters).group_by(Run.status)).all())
         rows = session.scalars(select(Run).where(*filters).order_by(Run.created_at.desc(), Run.id.desc())
                                .offset(offset).limit(limit)).all()
-        ids = [r.id for r in rows]
-        artifacts = session.scalars(select(Artifact).where(Artifact.run_id.in_(ids))).all() if ids else []
-        grouped = {}
-        for artifact in artifacts:
-            grouped.setdefault(artifact.run_id, []).append(artifact)
-        items = [workspace._run_item(row, None, grouped.get(row.id, [])) for row in rows]
-        from src.services.workspace_report_history import annotate_report_history
-        annotate_report_history(items)
-        for item in items:
-            item['artifacts'] = []
-    return dict(items=items, total=total, statusCounts=counts, offset=offset, limit=limit)
+        from src.services.workspace_report_history import run_listing
+        items = run_listing(workspace, session, rows)
+    return dict(items=items, total=sum(counts.values()), statusCounts=counts, offset=offset, limit=limit)
 
 
 def freeze_trading_inputs(workspace, task):

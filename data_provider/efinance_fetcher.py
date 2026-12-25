@@ -51,7 +51,6 @@ except (ValueError, TypeError):
     )
     _EF_CALL_TIMEOUT = 30
 
-from src.patches.eastmoney_patch import eastmoney_patch
 from src.config import get_config
 from .base import (
     BaseFetcher,
@@ -292,7 +291,8 @@ class EfinanceFetcher(BaseFetcher):
         self.sleep_max = sleep_max
         self._last_request_time: Optional[float] = None
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        if getattr(get_config(), "enable_eastmoney_patch", False):
+            from src.patches.eastmoney_patch import eastmoney_patch
             eastmoney_patch()
 
     @staticmethod

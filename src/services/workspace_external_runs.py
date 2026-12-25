@@ -1,6 +1,9 @@
 """Bridge existing executors into the run ledger without introducing another queue."""
 import json
 import uuid
+
+from sqlalchemy import update
+
 from src.storage import WorkspaceRunRecord, WorkspaceTaskRecord, utc_naive_now
 from src.services.user_activity_service import activity_scope
 
@@ -20,11 +23,21 @@ def begin(workspace, kind, name, market, subject, config, *, run_id=None, trigge
     return run_id
 
 
+def try_start(session, run_id):
+    """Acquire the external Run once, without reviving interrupted work."""
+    now = utc_naive_now()
+    return bool(session.execute(update(WorkspaceRunRecord).where(
+        WorkspaceRunRecord.id == run_id, WorkspaceRunRecord.status == 'queued',
+        WorkspaceRunRecord.cancel_requested.is_(False),
+    ).values(status='running', started_at=now, updated_at=now)).rowcount)
+
+
 def execute(workspace, run_id, callback, artifact_type):
     with workspace.db.session_scope() as session:
-        row = session.get(WorkspaceRunRecord, run_id)
-        row.status, row.started_at = 'running', utc_naive_now()
-        kind = row.task_kind
+        if not try_start(session, run_id):
+            from src.services.workspace_service import WorkspaceError
+            raise WorkspaceError('run_not_queued', '该运行已不在队列中，未重复执行。', 409)
+        kind = session.get(WorkspaceRunRecord, run_id).task_kind
     with activity_scope(kind, run_id):
         try:
             result = callback()

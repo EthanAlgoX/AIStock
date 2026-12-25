@@ -35,7 +35,7 @@ import {
 import type { StockIndexItem } from "../types/stockIndex";
 import { cn } from "../utils/cn";
 import { useUiLanguage } from "../contexts/UiLanguageContext";
-import { workspaceApi, type WorkspaceTask } from "../api/workspace";
+import { workspaceApi, type ScheduleDispatch, type WorkspaceTask } from "../api/workspace";
 
 type TaskKind = ScheduledTaskKind;
 type ScheduledPlanKind = TaskKind | "market_analysis" | "industry_analysis";
@@ -75,6 +75,16 @@ type ScheduledTaskPlan = Omit<ScheduleDraft, "kind"> & {
   nextRunAt: string;
   lastRunAt?: string | null;
   lastRunId?: string | null;
+  lastDispatch?: ScheduleDispatch | null;
+};
+
+const DISPATCH_LABELS: Record<ScheduleDispatch["status"], string> = {
+  claimed: "启动中…",
+  retrying: "等待重试",
+  launched: "已触发",
+  skipped: "已跳过",
+  failed: "调度失败",
+  interrupted: "调度中断",
 };
 
 const DEFAULT_DRAFT: ScheduleDraft = {
@@ -305,6 +315,7 @@ export default function ScheduledTasksPage() {
             nextRunAt: schedule.nextRunAt,
             lastRunAt: schedule.lastRunAt,
             lastRunId: schedule.lastRunId,
+            lastDispatch: schedule.lastDispatch,
             kind: isScheduledPlanKind(task?.kind) ? task.kind : "research",
             name: schedule.name,
             market: task?.market === "GLOBAL" ? "CN" : task?.market || "CN",
@@ -466,7 +477,7 @@ export default function ScheduledTasksPage() {
         publishToMarket: draft.publishToMarket,
         marketDashboardTitle: draft.name.trim(),
       });
-      const plan: ScheduledTaskPlan = { ...draft, id: schedule.id, taskId: task.id, createdAt: schedule.createdAt, enabled: schedule.enabled, timezone: schedule.timezone, nextRunAt: schedule.nextRunAt, lastRunAt: schedule.lastRunAt, lastRunId: schedule.lastRunId };
+      const plan: ScheduledTaskPlan = { ...draft, id: schedule.id, taskId: task.id, createdAt: schedule.createdAt, enabled: schedule.enabled, timezone: schedule.timezone, nextRunAt: schedule.nextRunAt, lastRunAt: schedule.lastRunAt, lastRunId: schedule.lastRunId, lastDispatch: schedule.lastDispatch };
       setPlans((current) => [...current, plan]);
       createdTask.current = null;
       setBuilderOpen(false);
@@ -514,6 +525,7 @@ export default function ScheduledTasksPage() {
       setPlans(current => current.map(item => item.id === schedule.id ? {
         ...item, name: schedule.name, enabled: schedule.enabled, timezone: schedule.timezone,
         nextRunAt: schedule.nextRunAt, lastRunAt: schedule.lastRunAt, lastRunId: schedule.lastRunId,
+        lastDispatch: schedule.lastDispatch === undefined ? item.lastDispatch : schedule.lastDispatch,
         scheduleMode: schedule.scheduleMode, runAt: schedule.runAt || item.runAt,
         intervalDays: String(schedule.intervalDays), intervalMinutes: String(schedule.intervalMinutes || item.intervalMinutes),
       } : item));
@@ -536,16 +548,21 @@ export default function ScheduledTasksPage() {
 
       <TaskCenterNav />
 
-      <p className="max-w-[75ch] text-xs leading-6 text-secondary-text"><UiLiteral text="浏览器关闭后计划仍会保留；服务重启后会恢复调度。每次触发都会创建独立 Run、数据快照和成果记录。" /></p>
+      <p className="max-w-[75ch] text-xs leading-6 text-secondary-text"><UiLiteral text="浏览器关闭后计划仍会保留，服务重启后会恢复调度。" /></p>
 
       <section className="min-w-0 border-y border-border" aria-labelledby="saved-plans-heading" aria-busy={loadingPlans}>
         <div className="flex flex-wrap items-baseline justify-between gap-3 py-4">
-          <h2 id="saved-plans-heading" className="text-lg font-semibold text-foreground"><UiLiteral text="已保存计划" /></h2>
+          <div className="flex items-center gap-3">
+            <h2 id="saved-plans-heading" className="text-lg font-semibold text-foreground"><UiLiteral text="已保存计划" /></h2>
+            {!!plans.length && <button type="button" className="min-h-11 text-sm text-primary hover:underline"
+              disabled={loadingPlans || mutating} onClick={() => setPlansRevision(value => value + 1)}>{uiLiteral("刷新")}</button>}
+          </div>
           <p className="text-xs text-secondary-text" role={loadingPlans ? "status" : undefined}>{loadingPlans ? uiLiteral("正在读取后端计划…") : plansError ? "—" : uiLiteral(`共 ${plans.length} 个已注册计划。`)}</p>
         </div>
         {plansError && <p role="alert" className="flex flex-wrap items-center justify-between gap-3 pb-4 text-sm text-danger">{uiLiteral(plansError)}<button className="btn-secondary" onClick={() => setPlansRevision(value => value + 1)}>{t('common.retry')}</button></p>}
         {!loadingPlans && plans.length > 0 && <div className="divide-y divide-border">{plans.map(plan => {
           const type = getTaskType(plan.kind);
+          const dispatch = plan.lastDispatch;
           return <article key={plan.id} className="grid min-w-0 gap-4 py-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-2"><h3 className="break-words font-semibold text-foreground">{plan.name}</h3><span className={`text-xs ${plan.enabled ? 'text-success' : 'text-secondary-text'}`}>{uiLiteral(plan.enabled ? '计划已启用' : '计划已暂停')}</span></div>
@@ -556,7 +573,31 @@ export default function ScheduledTasksPage() {
             </div>
             <dl className="grid min-w-0 grid-cols-2 gap-3 text-sm md:grid-cols-1">
               <div className="min-w-0"><dt className="text-xs text-secondary-text">{uiLiteral('下次运行')}</dt><dd className="mt-1 break-words tabular-nums">{plan.enabled ? <time dateTime={plan.nextRunAt}>{planTime(plan.nextRunAt, plan.timezone)}</time> : uiLiteral('计划已暂停')}</dd></div>
-              <div className="min-w-0"><dt className="text-xs text-secondary-text">{uiLiteral('上次运行')}</dt><dd className="mt-1 break-words tabular-nums">{plan.lastRunAt ? <time dateTime={plan.lastRunAt}>{planTime(plan.lastRunAt, plan.timezone)}</time> : uiLiteral('尚未运行')}</dd>{plan.lastRunId && <Link className="inline-flex min-h-11 items-center text-xs text-primary hover:underline" to={`/runs/${plan.lastRunId}`}>{uiLiteral('查看上次运行')}</Link>}</div>
+              {dispatch && <div className="min-w-0">
+                <dt className="text-xs text-secondary-text">{uiLiteral("本期调度")}</dt>
+                <dd className="mt-1 space-y-1 break-words tabular-nums">
+                  <time dateTime={dispatch.dueAt}>{planTime(dispatch.dueAt, plan.timezone)}</time>
+                  <p className={cn("font-medium", {
+                    "text-danger": dispatch.status === "failed" || dispatch.status === "interrupted",
+                    "text-warning": dispatch.status === "retrying" || dispatch.status === "skipped",
+                  })}>{uiLiteral(DISPATCH_LABELS[dispatch.status])}</p>
+                  <p className="text-xs text-secondary-text">{uiLiteral("尝试次数")} {dispatch.attempts}</p>
+                  {(dispatch.message || dispatch.errorCode) && <p className="text-xs">{dispatch.message || dispatch.errorCode}</p>}
+                  {dispatch.status === "retrying" && dispatch.retryAt && <p className="text-xs">
+                    {uiLiteral("下次重试")} <time dateTime={dispatch.retryAt}>{planTime(dispatch.retryAt, plan.timezone)}</time>
+                  </p>}
+                  {dispatch.runId && <Link className="inline-flex min-h-11 items-center text-xs text-primary hover:underline"
+                    to={`/runs/${encodeURIComponent(dispatch.runId)}`}>{uiLiteral("查看本次运行详情")}</Link>}
+                </dd>
+              </div>}
+              {(!dispatch || (!dispatch.runId && (plan.lastRunAt || plan.lastRunId))) && <div className="min-w-0">
+                <dt className="text-xs text-secondary-text">{uiLiteral("上次运行")}</dt>
+                <dd className="mt-1 break-words tabular-nums">
+                  {plan.lastRunAt ? <time dateTime={plan.lastRunAt}>{planTime(plan.lastRunAt, plan.timezone)}</time> : uiLiteral("尚未运行")}
+                  {plan.lastRunId && <Link className="flex min-h-11 items-center text-xs text-primary hover:underline"
+                    to={`/runs/${encodeURIComponent(plan.lastRunId)}`}>{uiLiteral("查看上次运行")}</Link>}
+                </dd>
+              </div>}
             </dl>
             <div className="flex flex-wrap items-start gap-2"><button type="button" disabled={mutating} onClick={() => void togglePlan(plan)} className="btn-secondary">{uiLiteral(plan.enabled ? '暂停计划' : '启用计划')}</button><button type="button" disabled={mutating} onClick={() => setPendingDelete(plan)} className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-secondary-text hover:bg-danger/10 hover:text-danger disabled:opacity-50" aria-label={uiLiteral(`删除计划 ${plan.name}`)}><Trash2 className="h-4 w-4" aria-hidden="true" /></button></div>
           </article>;

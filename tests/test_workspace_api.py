@@ -313,3 +313,28 @@ def test_portfolio_backend_api_saves_choice_without_running_or_scheduling(worksp
     assert workspace_service.list_runs() == []
     assert workspace_service.list_schedules() == []
     assert workspace_client.put(f'/workspace/portfolio-research/{account_id}/600519/backend', json={'decisionBackend': 'invalid'}).status_code == 422
+
+
+def test_proposal_draft_rejects_stale_edits_and_new_schedule_links(workspace_client):
+    draft = {"kind": "trading", "name": "Original", "market": "CN", "objective": "Review",
+             "subject": {"stock": "600519"}, "config": {"riskPolicy": {"maxPositions": 5}}}
+    original = workspace_client.post("/workspace/tasks", json=draft).json()
+    route = "/workspace/tasks/" + original["id"]
+    guard = {"expectedVersion": original["version"], "requireUnscheduled": True}
+    edited = workspace_client.patch(route, json={**guard, "name": "Edited"})
+    assert edited.status_code == 200
+    version = edited.json()["version"]
+    assert version == original["version"] + 1
+    stale = workspace_client.patch(route, json={**guard, "name": "Wrong tab"})
+    assert stale.status_code == 409 and "task_version_conflict" in stale.text
+    schedule = workspace_client.post("/workspace/schedules", json={
+        "taskId": original["id"], "name": "Daily", "scheduleMode": "daily", "runAt": "08:00",
+    }).json()
+    blocked = workspace_client.patch(route, json={
+        "expectedVersion": version, "requireUnscheduled": True, "subject": {"stock": "000001"},
+    })
+    assert blocked.status_code == 409 and "task_scheduled" in blocked.text
+    other = workspace_client.post("/workspace/tasks", json={**draft, "subject": {"stock": "000001"}}).json()
+    assert other["id"] != original["id"]
+    assert workspace_client.get(route).json() == edited.json()
+    assert workspace_client.get("/workspace/schedules").json() == [schedule]

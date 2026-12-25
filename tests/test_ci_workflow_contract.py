@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
+import json
 from pathlib import Path
 import re
 
@@ -156,3 +157,16 @@ def test_manual_acceptance_uses_existing_entrypoints_and_fails_on_check_errors()
         if "| tee " in str(step.get("run", "")):
             assert "set -o pipefail" in step["run"]
             assert step.get("continue-on-error") != "true"
+
+
+def test_web_gate_runs_vitest_after_install_before_build():
+    ci = _workflow(".github/workflows/ci.yml")
+    steps = ci["jobs"]["web-gate"]["steps"]
+    commands = [step["run"] for step in steps if "run" in step]
+    test_step = next(step for step in steps if step.get("run", "").startswith("npm test"))
+    assert commands.index("npm ci") < commands.index(test_step["run"]) < commands.index("npm run build")
+    assert test_step.get("continue-on-error") != "true"
+    assert json.loads(_read("apps/dsa-web/package.json"))["scripts"]["test"] == "vitest run"
+    _, filter_step, _ = _change_filters(ci)
+    filters = yaml.load(filter_step["with"]["filters"], Loader=yaml.BaseLoader)
+    assert {"apps/dsa-web/**", ".github/workflows/ci.yml"} <= set(filters["frontend"])

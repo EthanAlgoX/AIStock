@@ -155,7 +155,7 @@ def test_restart_closes_observed_active_stage(workspace):
 
 
 def test_legacy_trade_aliases_produce_report_and_server_owned_execution_boundary(workspace):
-    task = workspace.create_task(_task_payload(kind="trading", config={"executionMode": "paper"}))
+    task = workspace.create_task(_task_payload(kind="trading", subject={"stock": "000333"}, config={"executionMode": "paper"}))
     result = SimpleNamespace(success=True, content='{"TradeProposal":{"proposals":[{"ticker":"000333","side":"BUY","shares":1700}]},"RiskAssessment":{"approved":true},"PaperTradingRun":{"simulatedFillsCreated":99}}',
                              backend="test", model="test", tool_calls_log=[], error_code=None, error=None)
     with patch("src.services.workspace_service._WORKERS", _ImmediateExecutor()), patch.object(workspace, "_call_agent", return_value=result):
@@ -381,6 +381,7 @@ def test_unsupported_screening_market_is_rejected_before_creating_run(workspace)
 def test_trading_run_is_proposal_only_and_never_fabricates_fills(workspace):
     task = workspace.create_task(_task_payload(
         "trading",
+        subject={"stock": "600519"},
         config={
             "executionMode": "paper",
             "riskPolicy": {

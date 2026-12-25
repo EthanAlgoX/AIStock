@@ -45,6 +45,7 @@ jobs:
               - '.github/workflows/ci.yml'
             frontend:
               - 'apps/dsa-web/**'
+              - '.github/workflows/ci.yml'
             futu_packaging:
               - 'requirements.txt'
               - 'main.py'
@@ -267,5 +268,7 @@ jobs:
         run: npm ci
       - name: 🔎 Lint
         run: npm run lint
+      - name: 🧪 Vitest
+        run: npm test -- --maxWorkers=2
       - name: 🏗️ Build
         run: npm run build

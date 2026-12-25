@@ -149,6 +149,8 @@ class TaskCreateRequest(WorkspaceModel):
 
 
 class TaskUpdateRequest(WorkspaceModel):
+    expectedVersion: Optional[int] = Field(None, strict=True, ge=1)
+    requireUnscheduled: Optional[bool] = Field(None, strict=True)
     name: Optional[str] = Field(None, min_length=1, max_length=160)
     market: Optional[Literal["CN", "HK", "US", "TW", "JP", "KR", "GB", "CA", "AU", "IN", "DE", "FR", "CRYPTO", "GLOBAL"]] = None
     objective: Optional[str] = Field(None, min_length=1, max_length=30000)

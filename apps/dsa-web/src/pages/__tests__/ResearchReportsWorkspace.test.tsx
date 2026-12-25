@@ -38,6 +38,22 @@ describe("report-first research workspace", () => {
     api.loadStockIndex.mockResolvedValue({ loaded: true, fallback: false, data: [] });
   });
 
+  it("links a portfolio receipt to run details and retains ordinary proposals that reference a portfolio", async () => {
+    const task = workspaceTaskFixture({ kind: "trading", config: { portfolioId: 7 }, enabled: false });
+    const update = workspaceRunFixture({ ...task, name: "账户执行" }, {
+      id: "account", status: "running", resultSummary: { externalExecutor: true },
+    });
+    const proposal = workspaceRunFixture({ ...task, name: "正常提案" }, { id: "proposal" });
+    api.listRuns.mockResolvedValue([update, proposal]);
+    api.getRun.mockImplementation(async (id: string) => id === update.id ? update : proposal);
+    render(<MemoryRouter initialEntries={["/?run=account"]}><ResearchReportsWorkspace mode="trading" /></MemoryRouter>);
+    expect(await screen.findByRole("link", { name: "运行详情与数据来源" })).toHaveAttribute("href", "/runs/account");
+    expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /历史报告/ }));
+    expect(await screen.findByRole("button", { name: /正常提案/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /账户执行/ })).not.toBeInTheDocument();
+  });
+
   it("keeps failed research errors visible without opening provenance", async () => {
     const failed = { ...run("failed", "失败研究"), status: "failed" as const, artifacts: [], errorMessage: "行情服务超时，请重新运行" };
     api.listRuns.mockResolvedValue([failed]);

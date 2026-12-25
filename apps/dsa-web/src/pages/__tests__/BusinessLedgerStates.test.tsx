@@ -55,6 +55,32 @@ describe('business ledger request states', () => {
     expect(api.runHistory).toHaveBeenCalledTimes(2);
   });
 
+  it('backs off idle runs, refreshes schedules independently and pauses when hidden', async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    api.runHistory.mockResolvedValueOnce({ items: [], total: 0, statusCounts: {} })
+      .mockResolvedValue({ items: [], total: 1, statusCounts: { running: 1 } });
+    const view = mount(<TaskRunsPage />);
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(38000); });
+      expect(api.runHistory).toHaveBeenCalledTimes(4);
+      expect(api.listSchedules).toHaveBeenCalledTimes(1);
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+      expect(api.runHistory).toHaveBeenCalledTimes(4);
+      expect(api.listSchedules).toHaveBeenCalledTimes(1);
+      hidden.mockReturnValue(false);
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+      expect(api.runHistory).toHaveBeenCalledTimes(5);
+      expect(api.listSchedules).toHaveBeenCalledTimes(2);
+    } finally {
+      view.unmount();
+      hidden.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('waits for transactions and never presents a failed read as an empty ledger', async () => {
     const request = deferred<{ items: []; total: number }>();
     api.listTrades.mockReturnValueOnce(request.promise);

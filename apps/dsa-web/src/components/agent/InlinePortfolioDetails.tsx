@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../../utils/visiblePolling";
 import { useEffect, useState } from "react";
 import { portfoliosApi, type Portfolio } from "../../api/portfolios";
 import { toApiErrorMessage } from "../../api/error";
@@ -29,8 +30,7 @@ export function InlinePortfolioDetails({
   const [loading, setLoading] = useState(false);
   useEffect(() => {
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const load = async () => {
+    const stop = pollWhileVisible(async () => {
       setLoading(true);
       onLoadingChange?.(true);
       try {
@@ -38,6 +38,7 @@ export function InlinePortfolioDetails({
         if (active) {
           setDetail(data);
           setError("");
+          if (!data.busy && ["completed", "stopped"].includes(data.status)) return 300000;
         }
       } catch (e) {
         if (active) setError(toApiErrorMessage(e));
@@ -45,14 +46,12 @@ export function InlinePortfolioDetails({
         if (active) {
           setLoading(false);
           onLoadingChange?.(false);
-          timer = setTimeout(load, 30000);
         }
       }
-    };
-    void load();
+    }, 30000);
     return () => {
       active = false;
-      clearTimeout(timer);
+      stop();
       onLoadingChange?.(false);
     };
   }, [selected, retry, refreshKey, onLoadingChange]);

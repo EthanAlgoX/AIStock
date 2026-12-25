@@ -55,3 +55,53 @@ it('keeps the native account evidence explanation independent of a source contra
  expect(screen.queryByText(/由来源运行引擎维护账本/)).not.toBeInTheDocument();
  expect(screen.queryByText(/已导入来源账户/)).not.toBeInTheDocument();
 });
+
+const replay = {
+  ...portfolio, mode: "backtest", status: "ready", externalEvidence: undefined, timing: undefined,
+  config: { ...portfolio.config, externalRuntime: false },
+  evaluation: {
+    protocolId: "daily", sampleHash: null, cohortKey: "a", firstDate: null, lastDate: null,
+    samples: 0, complete: false, capitalMode: "single", markPrice: "close", filledOrders: 0, rejectedOrders: 0,
+    feesPaid: 0, slippagePaid: 0, averageExposure: null, benchmarkPriceReturn: null, excessVsBenchmark: null,
+  },
+} satisfies Portfolio;
+
+it.each([
+  ["awaiting_market_close", "下一交易日尚未收盘，收盘后可继续回放。", "2026-09-30"],
+  ["remaining_sessions", "仍有交易日待记账，可继续回放。", "2026-09-30"],
+  ["calendar_unavailable", "交易日历暂不可用，无法确认剩余交易日。", null],
+  ["no_sessions", "所选区间内没有交易日。", null],
+] as const)("explains %s without inventing a final trading day", (pendingReason, reason, expectedLastDate) => {
+  const evaluation = { ...replay.evaluation, expectedLastDate, pendingReason };
+  render(<MemoryRouter><PortfolioDetailWorkspace {...props} portfolio={{ ...replay, evaluation }} panel="executions" /></MemoryRouter>);
+  const message = screen.getByText(new RegExp(reason));
+  expect(message).toBeVisible();
+  if (expectedLastDate) expect(message).toHaveTextContent(`预期最后交易日 ${expectedLastDate}`);
+  else expect(message).not.toHaveTextContent("预期最后交易日");
+});
+
+it("shows only historical buys flagged for review by the account ledger", () => {
+  const historicalReview = [{ code: "TEST", date: "2026-09-03", signalDate: "2026-09-02", quantity: 200 }];
+  const view = render(<MemoryRouter><PortfolioDetailWorkspace {...props} portfolio={{ ...replay, historicalReview }} panel="executions" /></MemoryRouter>);
+  expect(screen.getByRole("heading", { name: "历史成交待复核 · 1" })).toBeVisible();
+  expect(screen.getByText(/原记录未改。/)).toBeVisible();
+  expect(screen.getByRole("listitem")).toHaveTextContent("2026-09-03 · TEST · 买入数量 200 · 信号日 2026-09-02");
+  view.rerender(<MemoryRouter><PortfolioDetailWorkspace {...props} portfolio={{ ...replay, historicalReview: [] }} panel="executions" /></MemoryRouter>);
+  expect(screen.queryByText(/历史成交待复核/)).not.toBeInTheDocument();
+});
+
+it("shows capped target holdings separately from fills and preserves a zero allowance", () => {
+  const portfolio: Portfolio = { ...replay, days: [{
+    date: "2026-09-03", equity: 10000, cash: 10000, marketValue: 0, dailyReturn: 0, benchmarkReturn: null,
+    trades: [], holdings: [], opinions: [],
+    executionConstraints: [{
+      code: "TEST", signalDate: "2026-09-02", requestedQuantity: 200, allowedQuantity: 0,
+      heldQuantity: 0, maxQuantity: 0, reasonCode: "reduce_only", reason: "Reduce only",
+    }],
+  }] };
+  render(<MemoryRouter><PortfolioDetailWorkspace {...props} portfolio={portfolio} panel="executions" /></MemoryRouter>);
+  expect(screen.getByRole("listitem")).toHaveTextContent("2026-09-03 · TEST · 目标持仓量 200 · 允许持仓量 0");
+  expect(screen.getByText("信号日已退出候选池，持仓只减不增。")).toBeVisible();
+  expect(screen.getByText("模拟账本尚无已确认成交。")).toBeVisible();
+  expect(screen.queryByText("未成交与拒单")).not.toBeInTheDocument();
+});

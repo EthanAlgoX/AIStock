@@ -1541,6 +1541,30 @@ class WorkspaceScheduleRecord(Base):
     __table_args__ = (Index('ix_workspace_schedule_due', 'enabled', 'next_run_at'),)
 
 
+class WorkspaceScheduleDispatchRecord(Base):
+    """One durable launch decision per scheduled UTC slot, independent of Run execution."""
+
+    __tablename__ = 'workspace_schedule_dispatches'
+
+    # Keep history even when a schedule is removed. A reused holding report may
+    # legitimately be linked to more than one scheduled occurrence.
+    schedule_id = Column(String(64), primary_key=True)
+    due_at = Column(DateTime, primary_key=True)
+    token = Column(String(64), nullable=False, unique=True)
+    status = Column(String(24), nullable=False)
+    attempted_at = Column(DateTime, nullable=False)
+    attempts = Column(Integer, nullable=False, default=1)
+    retry_at = Column(DateTime)
+    run_id = Column(String(64), index=True)
+    error_code = Column(String(64))
+    message = Column(Text)
+
+    __table_args__ = (
+        Index('ix_workspace_dispatch_retry', 'status', 'retry_at'),
+        Index('ix_workspace_dispatch_timeout', 'status', 'attempted_at'),
+    )
+
+
 class RuntimeResearchPlanRecord(Base):
     """Owner-only interval plan for one frozen, external rules evaluation."""
 

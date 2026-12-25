@@ -274,6 +274,36 @@ describe('MarketIntelligenceSection', () => {
     expect(screen.getAllByText('最近同步成功').length).toBeGreaterThan(0);
   });
 
+  it('distinguishes missing summary text from a missing artifact and preserves zero coverage', async () => {
+    const base = { enabled: true, task: { kind: "screening" }, schedules: [] };
+    const artifact = { type: "CandidateList", runId: "formal", createdAt: "2026-09-03T10:30:00Z" };
+    api.getMarketDashboard.mockResolvedValue({
+      market: "CN", widgetIds: ["subscriptions"], newsSourceIds: [], newsKeywords: [],
+      subscriptions: [
+        { ...base, id: "empty", title: "尚无结果", latestArtifact: null },
+        { ...base, id: "legacy", title: "历史报告", latestArtifact: artifact },
+        { ...base, id: "zero", title: "零候选", latestArtifact: { ...artifact,
+          summary: { text: "  ", candidateCount: 0, scannedCount: 0, universeSize: 1200, asOf: "2026-09-02" } } },
+        { ...base, id: "partial", title: "部分覆盖", latestArtifact: { ...artifact,
+          summary: { text: "有效摘要", scannedCount: 83 } } },
+      ],
+    });
+    renderPage();
+    const empty = within((await screen.findByText("尚无结果")).closest("article")!);
+    expect(empty.getByText("任务尚未产生可展示的成功成果。")).toBeVisible();
+    const legacy = within(screen.getByText("历史报告").closest("article")!);
+    expect(legacy.getByText("已有成果，暂无文字摘要。请查看完整成果。")).toBeVisible();
+    expect(legacy.getByRole("link", { name: "查看完整成果" })).toHaveAttribute("href", "/runs/formal");
+    const zero = within(screen.getByText("零候选").closest("article")!);
+    for (const value of ["候选数量 0", "已扫描 0", "股票池规模 1,200", "2026-09-02"]) {
+      expect(zero.getByText(value)).toBeVisible();
+    }
+    const partial = within(screen.getByText("部分覆盖").closest("article")!);
+    expect(partial.getByText("有效摘要")).toBeVisible();
+    expect(partial.getByText("已扫描 83")).toBeVisible();
+    expect(partial.queryByText(/股票池规模|候选数量|数据时点/)).toBeNull();
+  });
+
   it('shows an honest market-specific empty state and can reload persisted data', async () => {
     api.getList.mockResolvedValue({ total: 0, page: 1, limit: 50, items: [] });
     renderPage();

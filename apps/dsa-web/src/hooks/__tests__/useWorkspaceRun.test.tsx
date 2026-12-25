@@ -43,6 +43,29 @@ describe("durable workspace runs", () => {
     expect(api.cancelRun).not.toHaveBeenCalled();
   });
 
+  it("keeps a manual portfolio update out of proposal restoration and cancellation", async () => {
+    const task = workspaceTaskFixture({ kind: "trading", config: { portfolioId: 7 }, enabled: false });
+    const update = workspaceRunFixture(task, {
+      id: "account", status: "running", resultSummary: { externalExecutor: true },
+    });
+    api.listRuns.mockResolvedValue([update]);
+    const view = renderHook(() => useWorkspaceRun("trading"));
+    await settle();
+    expect(view.result.current.busy).toBe(false);
+    expect(view.result.current.activeRun).toBeNull();
+    expect(api.getRun).not.toHaveBeenCalled();
+    await act(async () => { await view.result.current.cancelRun(); });
+    expect(api.cancelRun).not.toHaveBeenCalled();
+
+    const proposal = workspaceRunFixture(task, { id: "proposal", status: "running" });
+    api.listRuns.mockResolvedValue([update, proposal]);
+    api.getRun.mockResolvedValue(proposal);
+    await act(async () => { await useWorkspaceRunStore.getState().refresh("trading"); });
+    expect(view.result.current.activeRun?.id).toBe("proposal");
+    await act(async () => { await view.result.current.cancelRun(); });
+    expect(api.cancelRun).toHaveBeenCalledWith("proposal");
+  });
+
   it("keeps an in-flight submission after unmount and prevents a second start", async () => {
     const first = renderHook(() => useWorkspaceRun("research"));
     await settle();

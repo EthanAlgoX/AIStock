@@ -126,6 +126,16 @@ export type PortfolioDay = {
   holdings: Holding[];
   opinions: Opinion[];
   trades: PaperTrade[];
+  executionConstraints?: {
+    code: string;
+    signalDate: string;
+    requestedQuantity: number;
+    allowedQuantity: number;
+    heldQuantity: number;
+    maxQuantity: number | null;
+    reasonCode: string;
+    reason: string;
+  }[];
   workspaceRunId?: string;
   paused?: boolean;
   replayed?: boolean;
@@ -136,6 +146,7 @@ export type PortfolioDay = {
 };
 export type Portfolio = {
   timing?: PortfolioTiming | null;
+  historicalReview?: { code: string; signalDate: string; date: string; quantity: number }[];
   executionLedger?: SimulationExecution[] | null;
   executionCoverage?: {source: string; sourceCount: number | null; returnedCount: number} | null;
   externalEvidence?: {recomputedAt?: string; sourceUpdatedAt: string; sourceBacktest: string; tradeCount?: number; fees?: number; slippage?: number; positions?: unknown; trades: unknown[]; decisions: unknown[]; lastClosedBar?: string; feedStatus?: string; modelEvaluation?: string; performanceBasis?: 'unit_nav' | 'account_equity'; metricsScope?: 'account_lifetime' | 'full_backtest'; curveScope?: 'selected_run' | 'full_backtest'};
@@ -154,6 +165,8 @@ export type Portfolio = {
   currency?: string;
   agentCalls?: {id:number;status:string;model:string;answer:string;input:unknown;error?:string;usage:Record<string,number>;createdAt:string}[];
   evaluation?: {
+    expectedLastDate?: string | null;
+    pendingReason?: "awaiting_market_close" | "remaining_sessions" | "calendar_unavailable" | "no_sessions" | null;
     protocolId: string; sampleHash: string | null; cohortKey: string;
     firstDate: string | null; lastDate: string | null; samples: number; complete: boolean | null;
     capitalMode: string; markPrice: string; filledOrders: number; rejectedOrders: number;

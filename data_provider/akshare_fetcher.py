@@ -43,7 +43,6 @@ from tenacity import (
     before_sleep_log,
 )
 
-from src.patches.eastmoney_patch import eastmoney_patch
 from src.config import get_config
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
 from .realtime_types import (
@@ -416,7 +415,8 @@ class AkshareFetcher(BaseFetcher):
         self._last_request_time: Optional[float] = None
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        if getattr(get_config(), "enable_eastmoney_patch", False):
+            from src.patches.eastmoney_patch import eastmoney_patch
             eastmoney_patch()
     
     def _set_random_user_agent(self) -> None:

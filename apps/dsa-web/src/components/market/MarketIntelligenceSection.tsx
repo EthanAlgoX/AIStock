@@ -446,6 +446,8 @@ const AnalysisSubscriptions = ({ subscriptions }: { subscriptions: MarketSubscri
         <div className="mt-5 divide-y divide-border border-y border-border">
           {visible.map((subscription) => {
             const artifact = subscription.latestArtifact;
+            const summary = artifact?.summary;
+            const asOf = summary?.asOf?.trim();
             const latestRun = subscription.latestRun;
             const running = latestRun?.status === 'queued' || latestRun?.status === 'running';
             const failed = latestRun?.status === 'failed';
@@ -458,17 +460,26 @@ const AnalysisSubscriptions = ({ subscriptions }: { subscriptions: MarketSubscri
                       <p className="text-sm font-semibold text-foreground">{subscription.title}</p>
                       {stock ? <span className="text-[11px] text-muted-text">{stock}</span> : null}
                       <span className={cn('text-[11px] font-medium', running && 'text-warning', failed && 'text-danger', !running && !failed && 'text-success')}>
-                        {RUN_STATUS_LABEL[latestRun?.status || ''] || (artifact ? tx("已有成果") : tx("等待首次运行"))}
+                        {tx(RUN_STATUS_LABEL[latestRun?.status || ''] || (artifact ? "已有成果" : "等待首次运行"))}
                       </span>
                     </div>
                     <p className="mt-2 max-w-[75ch] text-sm leading-6 text-secondary-text">
-                      {artifact?.summary.text || (running ? tx("新一轮分析正在运行，完成前继续保留上一份成功成果。") : failed ? latestRun?.errorMessage || tx("最近一次任务未完成，可在运行账本查看失败原因。") : tx("任务尚未产生可展示的成功成果。"))}
+                      {artifact ? summary?.text?.trim() || tx("已有成果，暂无文字摘要。请查看完整成果。")
+                        : running ? tx("运行中")
+                        : failed ? latestRun?.errorMessage || tx("最近一次任务未完成，可在运行账本查看失败原因。")
+                        : tx("任务尚未产生可展示的成功成果。")}
                     </p>
-                    {artifact?.summary.risks?.length ? <p className="mt-2 line-clamp-2 text-xs leading-5 text-warning">{tx("风险：")}{artifact.summary.risks.join('；')}</p> : null}
+                    {summary?.risks?.length ? <p className="mt-2 line-clamp-2 text-xs leading-5 text-warning">{tx("风险：")}{summary.risks.join('；')}</p> : null}
                     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-text">
                       <span>{subscription.task?.kind === 'research' ? tx("个股分析") : subscription.task?.kind === 'screening' ? tx("选股") : subscription.task?.kind === 'market_analysis' ? tx("宏观分析") : subscription.task?.kind === 'industry_analysis' ? tx("产业分析") : tx("Agent 任务")}</span>
-                      <span>{tx("成果时间")}{" "}{formatDateTime(artifact?.createdAt)}</span>
-                      {artifact?.summary.confidence != null ? <span>{tx("置信度")}{" "}{Math.round(artifact.summary.confidence * 100)}%</span> : null}
+                      {summary?.candidateCount != null && <span>{tx("候选数量")} {formatCount(summary.candidateCount)}</span>}
+                      {summary?.scannedCount != null && <span>{tx("已扫描")} {formatCount(summary.scannedCount)}</span>}
+                      {summary?.universeSize != null && <span>{tx("股票池规模")} {formatCount(summary.universeSize)}</span>}
+                      {asOf && <span>{tx("数据时点")} <time dateTime={asOf}>
+                        {/^\d{4}-\d{2}-\d{2}$/.test(asOf) ? asOf : formatDateTime(asOf, true)}
+                      </time></span>}
+                      {artifact && <span>{tx("成果时间")} {formatDateTime(artifact.createdAt)}</span>}
+                      {summary?.confidence != null ? <span>{tx("置信度")} {Math.round(summary.confidence * 100)}%</span> : null}
                     </div>
                   </div>
                   {artifact ? (

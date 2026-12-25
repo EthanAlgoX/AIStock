@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../utils/visiblePolling";
 import { useUiLanguage } from "../contexts/UiLanguageContext";
 import { uiLocale } from "../utils/uiLanguage";
 import { useUiLiteral } from '../hooks/useUiLiteral';
@@ -15,7 +16,7 @@ import {
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
-import { workspaceApi, type WorkspaceRun, type WorkspaceSchedule } from "../api/workspace";
+import { workspaceApi, type WorkspaceRun } from "../api/workspace";
 import { AppPage, PageHeader } from "../components/common";
 import { TaskCenterNav } from "../components/tasks/TaskCenterNav";
 
@@ -47,10 +48,10 @@ export default function TaskRunsPage() {
   const filter = (key:string, value:string) => { const next = new URLSearchParams(params); if (value) next.set(key, value); else next.delete(key); next.delete("offset"); setParams(next, {replace:true}); };
   const [retry, setRetry] = useState(0);
   const requestKey = `${filterKey}:${retry}`;
-  const [result, setResult] = useState<{ key: string; runs: WorkspaceRun[]; schedules: WorkspaceSchedule[]; total: number; counts: Record<string, number>; error?: string }>();
+  const [result, setResult] = useState<{ key: string; runs: WorkspaceRun[]; total: number; counts: Record<string, number>; error?: string }>();
   const current = result?.key === requestKey ? result : undefined;
   const runs = current?.runs || [];
-  const schedules = current?.schedules || [];
+  const [scheduleCount, setScheduleCount] = useState<number>();
   const total = current?.total ?? 0;
   const counts = current?.counts || {};
   const loading = !current;
@@ -59,21 +60,33 @@ export default function TaskRunsPage() {
 
   useEffect(() => {
     let active = true;
-    let pending = false;
-    const load = () => {
-      if (pending) return;
-      pending = true;
-      return Promise.all([workspaceApi.runHistory({...filters, offset, limit:30}), workspaceApi.listSchedules()])
-      .then(([nextRuns, nextSchedules]) => {
+    const stop = pollWhileVisible(async () => {
+      try {
+        const schedules = await workspaceApi.listSchedules();
+        if (active) setScheduleCount(schedules.length);
+      } catch {
+        if (active) setScheduleCount(undefined);
+      }
+    }, 60000);
+    return () => { active = false; stop(); };
+  }, [retry]);
+
+  useEffect(() => {
+    let active = true;
+    const stop = pollWhileVisible(async () => {
+      try {
+        const { items, total, statusCounts } = await workspaceApi.runHistory({ ...filters, offset, limit: 30 });
         if (!active) return;
-        setResult({ key: requestKey, runs: nextRuns.items, total: nextRuns.total, counts: nextRuns.statusCounts, schedules: nextSchedules });
-      })
-      .catch(() => { if (active) setResult(previous => ({ key: requestKey, runs: [], schedules: [], total: 0, counts: {}, ...(previous?.key === requestKey ? previous : {}), error: "任务账本读取失败，请稍后重试。" })); })
-      .finally(() => { pending = false; });
-    };
-    void load();
-    const timer = window.setInterval(() => { void load(); }, 4000);
-    return () => { active = false; window.clearInterval(timer); };
+        setResult({ key: requestKey, runs: items, total, counts: statusCounts });
+        return statusCounts.running || statusCounts.queued ? 4000 : 30000;
+      } catch {
+        if (active) setResult(previous => ({
+          key: requestKey, runs: [], total: 0, counts: {}, ...(previous?.key === requestKey ? previous : {}),
+          error: "任务账本读取失败，请稍后重试。",
+        }));
+      }
+    }, 15000);
+    return () => { active = false; stop(); };
   // URL parameters are the source of truth for shareable filters.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey]);
@@ -92,7 +105,7 @@ export default function TaskRunsPage() {
       {error ? <p role="alert" className="flex flex-wrap items-center justify-between gap-3 border-y border-danger/25 py-3 text-sm text-danger">{uiLiteral(error)}<button className="btn-secondary" onClick={() => setRetry(value => value + 1)}>{t('common.retry')}</button></p> : null}
 
       <section className="grid grid-cols-1 divide-y divide-border border-y border-border sm:grid-cols-3 sm:divide-x sm:divide-y-0" aria-label={uiLiteral("任务运行状态摘要")}>
-        <div className="bg-card px-5 py-4"><p className="text-xs text-secondary-text"><UiLiteral text={"已注册计划"} /></p><p className="mt-2 font-mono text-2xl font-semibold text-foreground">{summaryUnknown ? "—" : schedules.length}</p><p className="mt-1 text-xs text-muted-text"><UiLiteral text={"后端持久化调度"} /></p></div>
+        <div className="bg-card px-5 py-4"><p className="text-xs text-secondary-text"><UiLiteral text={"已注册计划"} /></p><p className="mt-2 font-mono text-2xl font-semibold text-foreground">{summaryUnknown ? "—" : scheduleCount ?? "—"}</p><p className="mt-1 text-xs text-muted-text"><UiLiteral text={"后端持久化调度"} /></p></div>
         <div className="bg-card px-5 py-4"><p className="text-xs text-secondary-text"><UiLiteral text={"匹配运行"} /></p><p className="mt-2 font-mono text-2xl font-semibold text-foreground">{summaryUnknown ? "—" : total}</p><p className="mt-1 text-xs text-muted-text"><UiLiteral text={"手动与定时运行"} /></p></div>
         <div className="bg-card px-5 py-4"><p className="text-xs text-secondary-text"><UiLiteral text={"正在运行"} /></p><p className="mt-2 font-mono text-2xl font-semibold text-foreground">{summaryUnknown ? "—" : (counts.running || 0) + (counts.queued || 0)}</p><p className="mt-1 text-xs text-muted-text"><UiLiteral text={"当前筛选范围内的排队与执行任务"} /></p></div>
       </section>

@@ -16,7 +16,7 @@ import TradingTaskSetupPage from "./TradingTaskSetupPage";
 import StockArchive from "../components/agent/StockArchive";
 import DefaultTaskLauncher from "../components/agent/DefaultTaskLauncher";
 
-import { visibleWorkspaceArtifacts, workspaceRunLabel, workspaceRunTone } from "../utils/workspaceOutcome";
+import { isExternalPortfolioRun, visibleWorkspaceArtifacts, workspaceRunLabel, workspaceRunTone } from "../utils/workspaceOutcome";
 const time = (value: string, language: string) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString(uiLocale(language), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -55,11 +55,13 @@ export default function ResearchReportsWorkspace({ mode }: { mode: "research" | 
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState<{ id: string; run?: WorkspaceRun; error?: string }>({ id: "" });
   const ledgerEntries = (activeRun ? [runs.find((run) => run.id === activeRun.id) || activeRun, ...runs.filter((run) => run.id !== activeRun.id)] : [...runs]);
-  const entries = ledgerEntries.filter((run) => !run.primaryReportRunId && !(trading && run.taskSnapshot.config?.portfolioId))
+  const entries = ledgerEntries.filter((run) => !run.primaryReportRunId && !(trading && isExternalPortfolioRun(run)))
     .sort((left, right) => Number(isRunActive(right)) - Number(isRunActive(left)) || Date.parse(right.createdAt) - Date.parse(left.createdAt));
   const requestedId = params.get("run") || (isRunActive(activeRun) ? activeRun?.id : undefined) || entries[0]?.id || "";
   const selectedId = ledgerEntries.find((run) => run.id === requestedId)?.primaryReportRunId || requestedId;
-  const selected = selectedId === activeRun?.id ? activeRun : detail.id === selectedId ? detail.run : undefined;
+  const current = selectedId === activeRun?.id ? activeRun : detail.id === selectedId ? detail.run : undefined;
+  const portfolioReceipt = trading && current && isExternalPortfolioRun(current);
+  const selected = portfolioReceipt ? undefined : current;
   const contextFirst = isRunActive(selected ?? null) || selected?.status === "failed" || !!selected?.errorMessage || !selected?.artifacts.length;
   const reportMeta = runs.find((run) => run.id === selectedId);
   const filtered = entries.filter((run) => `${run.reportTitle || ""} ${run.taskSnapshot.name} ${String(run.taskSnapshot.subject.stock || "")}`.toLowerCase().includes(query.toLowerCase()));
@@ -81,7 +83,7 @@ export default function ResearchReportsWorkspace({ mode }: { mode: "research" | 
         const run = await workspaceApi.getRun(selectedId);
         if (!mounted) return;
         setDetail({ id: selectedId, run });
-        if (isRunActive(run)) timer = setTimeout(() => void refresh(), 1500);
+        if (isRunActive(run) && !(trading && isExternalPortfolioRun(run))) timer = setTimeout(() => void refresh(), 1500);
       } catch {
         if (mounted) {
           setDetail((current) => ({ id: selectedId, run: current.id === selectedId ? current.run : undefined, error: "报告读取失败，正在自动重试。" }));
@@ -91,7 +93,7 @@ export default function ResearchReportsWorkspace({ mode }: { mode: "research" | 
     };
     void refresh();
     return () => { mounted = false; clearTimeout(timer); };
-  }, [selectedId, activeRun?.id, retry]);
+  }, [selectedId, activeRun?.id, retry, trading]);
 
   const select = (id: string) => {
     setHistoryOpen(false);
@@ -117,7 +119,7 @@ export default function ResearchReportsWorkspace({ mode }: { mode: "research" | 
     {mode !== "research" && selected && !isRunActive(selected) && selected.artifacts.length > 0 && <Link className="inline-flex min-h-11 items-center text-sm font-medium text-primary hover:underline" to={`/expert-review?sourceRun=${selected.id}`}>{tx("邀请专家讨论这份报告")}</Link>}
     {trading && <p className="flex items-start gap-2 text-sm leading-6 text-secondary-text"><ShieldCheck className="mt-1 h-4 w-4 shrink-0" />{tx("模拟盘 · 真实订单始终禁用。生成提案不等于已通过风险评估，也不等于已经成交。")}</p>}
     {(configOpen || (trading && configVisited)) && <section hidden={!configOpen} id="new-analysis-config" aria-label={trading ? tx("交易策略配置") : tx("新建分析配置")} className="border-b border-border pb-4">
-      {mode === "trading" ? <TradingTaskSetupPage onRunStarted={(run) => { select(run.id); setConfigOpen(false); }} /> : <AgentTaskSetupPage mode={mode} embedded onRunStarted={(run) => { select(run.id); setConfigOpen(false); }} />}
+      {mode === "trading" ? <TradingTaskSetupPage key={params.get("sourceRun") || ""} onRunStarted={(run) => { select(run.id); setConfigOpen(false); }} /> : <AgentTaskSetupPage mode={mode} embedded onRunStarted={(run) => { select(run.id); setConfigOpen(false); }} />}
     </section>}
     {mode === "research" && entries.length > 0 && !configOpen && !params.get("stock") && <DefaultTaskLauncher kind={mode} presentation="disclosure" onRunStarted={(run) => { select(run.id); setConfigOpen(false); }} />}
     {mode === "research" && <StockArchive onRunStarted={(run) => {select(run.id);setConfigOpen(false);}} />}
@@ -143,7 +145,9 @@ export default function ResearchReportsWorkspace({ mode }: { mode: "research" | 
       </section>
     </Drawer>
     <section aria-label={trading ? tx("模拟交易结果") : tx("分析报告详情")} className="min-w-0 rounded-xl border border-border bg-card p-4 md:p-6 lg:p-8">
-        {selected ? <>
+        {portfolioReceipt ? <p className="py-16 text-center text-sm text-secondary-text">
+          {tx("策略账户更新")} · <Link className="text-primary hover:underline" to={`/runs/${encodeURIComponent(selectedId)}`}>{tx("运行详情与数据来源")}</Link>
+        </p> : selected ? <>
           {contextFirst && runContext}
 
           {selected.artifacts.length ? <StockResearchArtifacts key={selected.id} artifacts={visibleWorkspaceArtifacts(selected.artifacts)} researchPresentation={mode === "research" ? "memo" : "default"} /> : <div className="py-16 text-center"><FileText className="mx-auto mb-4 h-7 w-7 text-muted-text" /><p className="text-sm text-secondary-text">{isRunActive(selected) ? tx("正在准备证据与报告，成果生成后会自动显示。") : tx("本次运行没有生成报告，可查看运行详情了解原因。")}</p></div>}

@@ -13,7 +13,7 @@ import WorkflowArtifact from "../components/agent/WorkflowArtifact";
 import RunStages from "../components/agent/RunStages";
 import { cn } from "../utils/cn";
 
-import { visibleWorkspaceArtifacts, workspaceRunLabel, workspaceRunTone } from "../utils/workspaceOutcome";
+import { visibleWorkspaceArtifacts, workspaceRunLabel, workspaceRunTone, workspaceUsageLabel } from "../utils/workspaceOutcome";
 
 const formatTime = (value: string | null | undefined, locale: string) => {
   if (!value) return "—";
@@ -97,7 +97,11 @@ export default function TaskRunDetailPage() {
     try {
       if (active) { await workspaceApi.cancelRun(run.id);setRun(await workspaceApi.getRun(run.id)); }
       else {
-        const task = await workspaceApi.createTask({kind:run.kind,name:run.taskSnapshot.name,market:run.taskSnapshot.market,objective:run.taskSnapshot.objective,subject:run.taskSnapshot.subject,config:run.taskSnapshot.config,capabilities:run.taskSnapshot.capabilities});
+        const { name, market, objective, subject, config, capabilities } = run.taskSnapshot;
+        const nextConfig = { ...config };
+        // The backend resolves the latest available methods for this new task.
+        delete nextConfig.methodSnapshot;
+        const task = await workspaceApi.createTask({ kind: run.kind, name, market, objective, subject, config: nextConfig, capabilities });
         const next = await workspaceApi.runTask(task.id);navigate(`/runs/${next.id}`);
       }
     } catch {setActionError("操作未确认，请检查运行列表后重试；原运行记录已保留。");}
@@ -127,10 +131,10 @@ export default function TaskRunDetailPage() {
           {sourceId && <Link className="btn-secondary" to={`/runs/${encodeURIComponent(sourceId)}`}><UiLiteral text={"查看来源运行"} /></Link>}
           {!active && run.kind === "screening" && <Link className="btn-secondary" to={`/trading?sourceRun=${encodeURIComponent(run.id)}`}><UiLiteral text={"以此候选生成交易提案"} /></Link>}
           {!active && <Link className="btn-secondary" to={`/expert-review?sourceRun=${encodeURIComponent(run.id)}`}><UiLiteral text={"基于此结果请专家讨论"} /></Link>}
-          {!run.resultSummary?.externalExecutor && <button className="btn-secondary" disabled={acting || Boolean(run.cancelRequested)} onClick={() => void act()}>{acting ? uiLiteral("处理中…") : active ? run.cancelRequested ? uiLiteral("已请求停止") : uiLiteral("停止本次运行") : uiLiteral("按原配置重新运行（产生新消耗）")}</button>}
+          {!run.resultSummary?.externalExecutor && <button className="btn-secondary" disabled={acting || Boolean(run.cancelRequested)} onClick={() => void act()}>{acting ? uiLiteral("处理中…") : active ? run.cancelRequested ? uiLiteral("已请求停止") : uiLiteral("停止本次运行") : uiLiteral("使用最新可用的方法版本重新运行（产生新消耗）")}</button>}
         </div>
         {universe && <p className="text-sm text-secondary-text"><UiLiteral text={"本次冻结股票："} />{universe.symbols?.join("、")} <UiLiteral text={" · 来源时点："} />{universe.asOf ? formatTime(universe.asOf, uiLocale(language)) : uiLiteral("提交时的自选 / 持仓")}<UiLiteral text={"。仅生成提案，无订单与模拟成交。"} /></p>}
-        <p className="text-sm text-secondary-text"><UiLiteral text={"本次模型用量："} />{run.artifacts.some(a => a.type === "PortfolioUpdate") ? uiLiteral("固定规则运行，未调用模型，Token 消耗为 0") : run.usage?.recorded ? uiLiteral(`${run.usage.tokens.toLocaleString()} tokens · ${run.usage.calls} 次调用 · 其中估算 ${run.usage.estimatedTokens.toLocaleString()} tokens`) : uiLiteral("暂无可归属的用量记录，不能视为零消耗")}<UiLiteral text={"。独立子运行用量在各自详情查看。"} /></p>
+        <p className="text-sm text-secondary-text"><UiLiteral text={"本次模型用量："} />{uiLiteral(workspaceUsageLabel(run))}<UiLiteral text={"。独立子运行用量在各自详情查看。"} /></p>
         {actionError && <p role="alert" className="text-sm text-danger">{uiLiteral(actionError)}</p>}
       </section>
       <RunStages run={run} />

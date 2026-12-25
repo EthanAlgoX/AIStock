@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../../utils/visiblePolling";
 import { simulationTimeTicks } from "../../utils/simulationTimeAxis";
 import { simulationPercentTickFormatter } from "../../utils/simulationPercentAxis";
 import { InlinePortfolioDetails } from "./InlinePortfolioDetails";
@@ -63,8 +64,7 @@ export function SimulationOverview({
   const refreshing = loading || detailLoading;
   useEffect(() => {
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const load = async () => {
+    const stop = pollWhileVisible(async () => {
       setLoading(true);
       try {
         const result = await simulationOverviewApi.get();
@@ -81,14 +81,12 @@ export function SimulationOverview({
       } finally {
         if (active) {
           setLoading(false);
-          timer = setTimeout(load, 30000);
         }
       }
-    };
-    void load();
+    }, 30000);
     return () => {
       active = false;
-      clearTimeout(timer);
+      stop();
     };
   }, [refreshKey]);
   const filtered = rows

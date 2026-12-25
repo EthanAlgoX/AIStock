@@ -27,6 +27,7 @@ from src.agent.capability_grants import (
     runtime_mcp_tool_name,
 )
 from src.config import get_config
+from src.services import workspace_dashboard, workspace_dispatch
 from src.services.expert_personas import build_expert_prompt
 from src.services.expert_avatar import validate_avatar
 from src.services.workspace_outcomes import business_outcome, valid_artifact, normalize_trade_proposal, report_artifacts
@@ -289,8 +290,11 @@ class WorkspaceService:
                 if not existing or getattr(existing, key_field) != getattr(row, key_field):
                     raise
 
+        experts = {row.id: row for row in session.scalars(select(WorkspaceExpertRecord).where(
+            WorkspaceExpertRecord.id.in_([item["id"] for item in BUILTIN_EXPERTS]),
+        ))}
         for item in BUILTIN_EXPERTS:
-            existing = session.get(WorkspaceExpertRecord, item["id"])
+            existing = experts.get(item["id"])
             if existing:
                 if (existing.built_in and existing.expert_key == item["key"]
                         and existing.prompt == item.get("legacyPrompt")):
@@ -304,8 +308,11 @@ class WorkspaceService:
                 focus_json=_dump(item["focus"]), prompt=item["prompt"], built_in=True,
             ), "expert_key")
         session.flush()
+        team_ids = set(session.scalars(select(WorkspaceExpertTeamRecord.id).where(
+            WorkspaceExpertTeamRecord.id.in_([item["id"] for item in BUILTIN_TEAMS]),
+        )))
         for item in BUILTIN_TEAMS:
-            if session.get(WorkspaceExpertTeamRecord, item["id"]):
+            if item["id"] in team_ids:
                 continue
             insert_builtin(WorkspaceExpertTeamRecord(
                 id=item["id"], team_key=item["key"], name=item["name"],
@@ -1358,6 +1365,15 @@ class WorkspaceService:
             raise WorkspaceError("method_too_long", "所选方法合计过长，请精简到 30000 字以内。", 422)
         return {"skills": items}
 
+    @staticmethod
+    def _run_skills(task, ids):
+        """Subselect frozen workspace instructions, including each expert's own subset."""
+        by_id = {item["id"]: item for item in task["runContext"]["methodSnapshot"]["skills"]}
+        selected = [by_id[skill_id] for skill_id in ids]
+        return ([item["id"] for item in selected if item.get("builtIn")],
+                "\n\n".join(f"### {item['name']}\n{item['instructions']}"
+                            for item in selected if not item.get("builtIn")))
+
     # Task definitions and runs ----------------------------------------------------
     @staticmethod
     def _external_task_condition(task_id):
@@ -1456,6 +1472,24 @@ class WorkspaceService:
                         normalize_bindings(_load(row.capability_bindings_json, {}))["skillIds"]
                     )
                 row.config_json = _dump(updated_config)
+            if payload.get("expectedVersion") is not None or payload.get("requireUnscheduled"):
+                # Reserve this revision and check the schedule binding in one write.
+                # A draft opened in another tab may have been scheduled since load.
+                expected = payload.get("expectedVersion", row.version)
+                guard = update(WorkspaceTaskRecord).where(
+                    WorkspaceTaskRecord.id == task_id, WorkspaceTaskRecord.archived_at.is_(None),
+                    WorkspaceTaskRecord.version == expected,
+                )
+                scheduled = select(WorkspaceScheduleRecord.id).where(WorkspaceScheduleRecord.task_id == task_id).exists()
+                if payload.get("requireUnscheduled"):
+                    guard = guard.where(~scheduled)
+                with session.no_autoflush:
+                    if row.version != expected or not session.execute(
+                        guard.values(version=expected + 1).execution_options(synchronize_session=False)
+                    ).rowcount:
+                        if payload.get("requireUnscheduled") and session.scalar(select(scheduled)):
+                            raise WorkspaceError("task_scheduled", "该策略已关联定时计划，请另存为新任务。", 409)
+                        raise WorkspaceError("task_version_conflict", "该任务已被修改，请刷新后重试或另存为新任务。", 409)
             row.version += 1
             row.updated_at = utc_naive_now()
             session.flush()
@@ -1503,6 +1537,7 @@ class WorkspaceService:
 
     def _create_run(self, task_id: str, trigger_type: str = "manual") -> dict[str, Any]:
         from src.services.member_service import current_member
+        claim = workspace_dispatch.take_claim() if trigger_type == "schedule" else None
         if current_member():
             with self.db.get_session() as session:
                 active = session.scalar(select(func.count()).select_from(WorkspaceRunRecord).where(
@@ -1514,8 +1549,9 @@ class WorkspaceService:
             self._require_editable_task(session, task_id)
         if not task["enabled"]:
             raise WorkspaceError("task_disabled", "任务已停用，不能运行。", 409)
-        method_snapshot = (task.get("config") or {}).get("methodSnapshot")
-        if task["kind"] in {"research", "screening"} and isinstance(method_snapshot, dict):
+        formal = task["kind"] in {"research", "screening"} and task["config"].get("strategyVersionId")
+        method_snapshot = task["config"].get("methodSnapshot") if formal else None
+        if isinstance(method_snapshot, dict):
             frozen = method_snapshot.get("skills")
             selected = task["capabilities"]["skillIds"]
             if (not isinstance(frozen, list) or len(frozen) != len(selected)
@@ -1555,6 +1591,9 @@ class WorkspaceService:
             from src.services.portfolio_research_service import PortfolioResearchService
             context, existing_run = PortfolioResearchService(self).prepare_run(task, trigger_type)
             if existing_run:
+                if claim:
+                    with self.db.session_scope() as session:
+                        workspace_dispatch.attach_run(session, claim, existing_run, reused=True)
                 return self.get_run(existing_run)
             if context:
                 task["portfolioContext"] = context
@@ -1577,9 +1616,19 @@ class WorkspaceService:
             "runContext": {"dataSnapshotId": snapshot_id, "asOf": _iso(now)},
             "capabilitySnapshot": self._capability_snapshot(task["capabilities"]),
         }
+        # Only published workflows have an approved task-level method. For
+        # other tasks capture the selection at enqueue time, never from a
+        # caller-provided config or a later edit while the run is queued.
+        if not isinstance(method_snapshot, dict):
+            method_snapshot = (self._method_snapshot(task["capabilities"]["skillIds"])
+                               if task["capabilities"]["skillIds"] else {"skills": []})
+            task_snapshot["runContext"]["methodSnapshot"] = method_snapshot
+        task_snapshot["capabilitySnapshot"]["skills"] = [
+            {"id": item["id"], "version": item.get("version")} for item in method_snapshot["skills"]
+        ]
         if task["config"].get("discussionProtocol") == "cross_response_v1":
             from src.services.workspace_discussion import freeze_discussion
-            task_snapshot["discussionSnapshot"] = freeze_discussion(self, task)
+            task_snapshot["discussionSnapshot"] = freeze_discussion(self, task_snapshot)
             task_snapshot["capabilitySnapshot"]["experts"] = [
                 {"id": member["expert"]["id"], "version": member["expert"]["version"]}
                 for member in task_snapshot["discussionSnapshot"]["members"]
@@ -1593,6 +1642,8 @@ class WorkspaceService:
             run = WorkspaceRunRecord(id=run_id, task_id=task_id, task_kind=task["kind"], status="queued", trigger_type=trigger_type, data_snapshot_id=snapshot_id, task_snapshot_json=_dump(task_snapshot))
             snapshot = WorkspaceDataSnapshotRecord(id=snapshot_id, run_id=run_id, as_of=now, source_ids_json=_dump(source_ids), source_versions_json=_dump({source_id: {"selectedAt": _iso(now)} for source_id in source_ids}), quality_json=_dump({"status": "pending", "warnings": []}))
             session.add_all([run, snapshot])
+            if claim:
+                workspace_dispatch.attach_run(session, claim, run_id)
         cancel_event = threading.Event()
         with _CANCEL_LOCK:
             _CANCEL_EVENTS[run_id] = cancel_event
@@ -1611,19 +1662,22 @@ class WorkspaceService:
 
         context_token = ACTIVE_WORKSPACE_RUN.set(run_id)
         holding_token = ACTIVE_HOLDING_CONTEXT.set(None)
+        cleanup_signal = True
         try:
             with self.db.session_scope() as session:
+                started = utc_naive_now()
+                acquired = session.execute(update(WorkspaceRunRecord).where(
+                    WorkspaceRunRecord.id == run_id,
+                    WorkspaceRunRecord.status == "queued",
+                    WorkspaceRunRecord.cancel_requested.is_(False),
+                ).values(status="running", started_at=started, updated_at=started)).rowcount
                 row = session.get(WorkspaceRunRecord, run_id)
-                if not row or row.cancel_requested:
-                    if row:
-                        row.status, row.completed_at = "cancelled", utc_naive_now()
-                        from src.services.workspace_discussion import publish_chat_reply
-                        publish_chat_reply(session, row)
+                if not acquired and (not row or row.status != "queued" or not row.cancel_requested):
+                    cleanup_signal = not row or row.status != "running"
                     return
-                row.status, row.started_at, row.updated_at = "running", utc_naive_now(), utc_naive_now()
                 task = _load(row.task_snapshot_json, {})
             ACTIVE_HOLDING_CONTEXT.set(task.get("portfolioContext"))
-            if cancel_event.is_set():
+            if not acquired or cancel_event.is_set():
                 self._finish_run(run_id, "cancelled")
                 return
             from src.services.user_activity_service import activity_scope, record_activity
@@ -1634,11 +1688,8 @@ class WorkspaceService:
             if cancel_event.is_set():
                 self._finish_run(run_id, "cancelled")
             elif result["success"]:
-                self._finish_run(run_id, "completed", summary=result["summary"])
-                quality_note = ("JEV classification uses closed daily bars; it does not include news or fundamentals."
-                                if result.get('summary', {}).get('backend') == 'jev'
-                                else "执行结束不等于数据质量已验证；实际覆盖与缺失见报告。")
-                self._mark_snapshot_quality(run_id, "unverified", [quality_note, *(result.get("warnings") or [])])
+                if not self._finish_run(run_id, "completed", summary=result["summary"], warnings=result.get("warnings")):
+                    return
                 if task.get("config", {}).get("portfolioHolding") or task.get("config", {}).get("portfolioWatch"):
                     try:
                         from src.services.portfolio_research_service import PortfolioResearchService
@@ -1647,15 +1698,15 @@ class WorkspaceService:
                         logger.exception("Failed to send scheduled portfolio research notification for %s", run_id)
             else:
                 self._finish_run(run_id, "failed", error_code=result.get("errorCode") or "agent_failed", error_message=result.get("error") or "Agent 任务执行失败。")
-                self._mark_snapshot_quality(run_id, "degraded", [result.get("error") or "Agent 任务执行失败。"])
         except Exception as exc:  # noqa: BLE001 - terminal state must be durable.
             logger.exception("Workspace run %s failed", run_id)
             self._finish_run(run_id, "failed", error_code="workspace_run_failed", error_message=str(exc)[:1000])
         finally:
             ACTIVE_WORKSPACE_RUN.reset(context_token)
             ACTIVE_HOLDING_CONTEXT.reset(holding_token)
-            with _CANCEL_LOCK:
-                _CANCEL_EVENTS.pop(run_id, None)
+            if cleanup_signal:
+                with _CANCEL_LOCK:
+                    _CANCEL_EVENTS.pop(run_id, None)
 
     def _execute_agent_task(self, run_id: str, task: dict[str, Any], cancel_event: threading.Event) -> dict[str, Any]:
         kind = task["kind"]
@@ -1664,18 +1715,30 @@ class WorkspaceService:
             from src.services.portfolio_jev_service import execute_portfolio_decision
             return execute_portfolio_decision(self, run_id, task, cancel_event)
         bindings = normalize_bindings(task.get("capabilities"))
-        version_id = (task.get("config") or {}).get("strategyVersionId")
-        if kind in {"research", "screening"} and version_id is not None:
+        version_id = config.get("strategyVersionId") if kind in {"research", "screening"} else None
+        if version_id is not None:
             required_tool = "run_stock_research" if kind == "research" else "run_stock_screening"
             if required_tool not in bindings["toolIds"]:
                 return {"success": False, "errorCode": "workflow_tool_required", "error": f"请在任务能力中启用 {required_tool}。"}
         method_snapshot = config.get("methodSnapshot") if version_id is not None else None
-        if isinstance(method_snapshot, dict) and isinstance(method_snapshot.get("skills"), list):
+        # A saved formal method is part of its approved configuration. Ordinary
+        # tasks must still have permission to use their queued selection.
+        if not method_snapshot and bindings["skillIds"] and task.get("runContext"):
+            enabled = {item["id"] for item in self.list_skills() if item["enabled"]}
+            if not enabled.issuperset(bindings["skillIds"]):
+                return {"success": False, "errorCode": "capability_binding_invalid",
+                        "error": "排队期间所选 Skill 已被停用或归档，请重新选择方法。"}
+        if task.get("discussionSnapshot"):
+            # Member prompts are frozen individually, including legacy follow-ups.
+            builtin_skills, custom_skill_instructions = [], ""
+        elif isinstance(method_snapshot, dict) and isinstance(method_snapshot.get("skills"), list):
             selected_methods = method_snapshot["skills"]
             builtin_skills = [item["id"] for item in selected_methods if item.get("builtIn")]
             custom_skill_instructions = "\n\n".join(
                 f"### {item['name']}\n{item['instructions']}" for item in selected_methods
             )
+        elif "methodSnapshot" in (task.get("runContext") or {}):
+            builtin_skills, custom_skill_instructions = self._run_skills(task, bindings["skillIds"])
         else:
             builtin_skills, custom_skill_instructions = self.resolve_skill_selection(bindings["skillIds"])
         if kind in {"research", "screening"} and version_id is not None:
@@ -1912,7 +1975,8 @@ class WorkspaceService:
         catalog = self.capability_catalog()
         return {
             "bindings": bindings,
-            "skills": [{"id": item["id"], "version": item.get("version", 1)} for item in catalog["skills"] if item["id"] in bindings["skillIds"]],
+            "catalogSkills": [{"id": item["id"], "version": item.get("version"), "enabled": item["enabled"]}
+                              for item in catalog["skills"] if item["id"] in bindings["skillIds"]],
             "tools": [{"id": item["id"], "policy": item.get("policy", {})} for item in catalog["tools"] if item["id"] in bindings["toolIds"]],
             "mcpServers": [{"id": item["id"], "healthStatus": item.get("healthStatus"), "capabilities": item.get("capabilities", [])} for item in catalog["mcpServers"] if item["id"] in bindings["mcpIds"]],
             "dataSources": [{"id": item.get("sourceId"), "availability": item.get("availability")} for item in catalog["dataSources"] if item.get("sourceId") in bindings["dataSourceIds"]],
@@ -2141,7 +2205,22 @@ class WorkspaceService:
 
     def _store_artifact(self, run_id: str, artifact_type: str, title: str, content: Any, text: Optional[str] = None) -> None:
         with self.db.session_scope() as session:
-            session.add(WorkspaceArtifactRecord(id=uuid.uuid4().hex, run_id=run_id, artifact_type=artifact_type, title=title[:200], content_json=_dump(content), content_text=text))
+            session.add(WorkspaceArtifactRecord(
+                id=uuid.uuid4().hex, run_id=run_id, artifact_type=artifact_type,
+                title=title[:200], content_json=_dump(content), content_text=text,
+            ))
+            # Late results are rare. Invalidate the derived projection in the
+            # same transaction, after taking the write lock on the artifact.
+            session.flush()
+            row = session.scalar(select(WorkspaceRunRecord).where(
+                WorkspaceRunRecord.id == run_id, WorkspaceRunRecord.status.not_in(("queued", "running")),
+            ))
+            if row:
+                row.updated_at = utc_naive_now()
+                summary = _load(row.result_summary_json, {})
+                if isinstance(summary, dict) and "_listing" in summary:
+                    summary.pop("_listing")
+                    row.result_summary_json = _dump(summary)
 
     def record_workflow_result(self, result: dict[str, Any], subject: dict[str, Any], *, parent_run_id: Optional[str] = None) -> str:
         """Attach a completed chat-tool workflow to the existing run/artifact ledger."""
@@ -2179,45 +2258,75 @@ class WorkspaceService:
                 config_json=_dump(config), capability_bindings_json=_dump(bindings), enabled=False,
             ))
             session.flush()
-            session.add(WorkspaceRunRecord(
+            row = WorkspaceRunRecord(
                 id=run_id, task_id=task_id, task_kind=kind, status="completed", trigger_type="agent_tool",
                 task_snapshot_json=_dump(snapshot), completed_at=now,
                 result_summary_json=_dump({"artifactTypes": [result["contract"]], "parentRunId": parent_run_id,
                                           "externalExecutor": True}),
-            ))
+            )
+            session.add(row)
             session.flush()
-            session.add(WorkspaceArtifactRecord(
+            artifact = WorkspaceArtifactRecord(
                 id=uuid.uuid4().hex, run_id=run_id, artifact_type=result["contract"],
                 title=name, content_json=_dump(result),
-            ))
+            )
+            session.add(artifact)
+            self._cache_run_listing(row, [artifact])
         return run_id
 
-    def _finish_run(self, run_id: str, status: str, *, summary: Optional[dict[str, Any]] = None, error_code: Optional[str] = None, error_message: Optional[str] = None) -> None:
+    def _finish_run(
+        self, run_id: str, status: str, *, summary: Optional[dict[str, Any]] = None,
+        error_code: Optional[str] = None, error_message: Optional[str] = None,
+        warnings: Optional[list[str]] = None,
+    ) -> bool:
+        """Only the first terminal transition may publish results or notify."""
         with self.db.session_scope() as session:
+            now = utc_naive_now()
+            changed = session.execute(update(WorkspaceRunRecord).where(
+                WorkspaceRunRecord.id == run_id, WorkspaceRunRecord.status.in_(["queued", "running"]),
+            ).values(status=status, completed_at=now, updated_at=now,
+                     error_code=error_code, error_message=error_message)).rowcount
+            if not changed:
+                return False
             row = session.get(WorkspaceRunRecord, run_id)
-            if not row:
-                return
-            row.status, row.completed_at, row.updated_at = status, utc_naive_now(), utc_naive_now()
             summary = {**_load(row.result_summary_json, {}), **(summary or {})}
             for stage in summary.get("stages", []):
                 if stage.get("status") == "running":
-                    stage.update(status=status, completedAt=_iso(utc_naive_now()))
-            types = session.execute(select(WorkspaceArtifactRecord.artifact_type).where(
+                    stage.update(status=status, completedAt=_iso(now))
+            artifacts = session.scalars(select(WorkspaceArtifactRecord).where(
                 WorkspaceArtifactRecord.run_id == run_id
-            )).scalars().all()
-            summary["artifactTypes"] = list(dict.fromkeys(types))
+            )).all()
+            summary["artifactTypes"] = list(dict.fromkeys(item.artifact_type for item in artifacts))
             row.result_summary_json = _dump(summary)
-            row.error_code, row.error_message = error_code, error_message
+            if row.data_snapshot_id:
+                snapshot = session.get(WorkspaceDataSnapshotRecord, row.data_snapshot_id)
+                if snapshot:
+                    try:
+                        self._mark_snapshot_quality(snapshot, status, summary, error_message, warnings)
+                    except Exception:
+                        # Bad quality metadata must not discard a completed task.
+                        # The database commit itself remains atomic with the Run.
+                        logger.exception("Could not format snapshot quality for %s", run_id)
+                        snapshot.quality_json = _dump({"status": "degraded", "warnings": ["数据质量信息不可用。"]})
+            if error_code in {"runtime_restarted", "queue_unavailable"}:
+                workspace_dispatch.fail_run(session, run_id, error_code, error_message)
             from src.services.workspace_discussion import publish_chat_reply
-            publish_chat_reply(session, row)
+            try:
+                with session.begin_nested():
+                    publish_chat_reply(session, row)
+            except Exception:
+                logger.exception("Could not publish chat reply for %s", run_id)
+                summary["chatReplyStatus"] = "failed"
+                row.result_summary_json = _dump(summary)
+            self._cache_run_listing(row, artifacts)
             kind = row.task_kind
-            outputs = [artifact.content_text for artifact in session.scalars(select(WorkspaceArtifactRecord).where(
-                WorkspaceArtifactRecord.run_id == run_id)) if artifact.content_text]
+            outputs = [item.content_text for item in artifacts if item.content_text]
         from src.services.user_activity_service import activity_scope, record_activity
         with activity_scope(kind, run_id):
             record_activity('task_result', resource=run_id, status=status,
                             content=_dump({'answers': outputs, 'summary': summary,
                                            'errorCode': error_code, 'error': error_message}))
+        return True
 
     def _set_run_stage(self, run_id: str, stage_id: str, label: str, status: str) -> None:
         """Persist observed execution stages, not a simulated progress percentage."""
@@ -2234,13 +2343,21 @@ class WorkspaceService:
             stage["status"] = status
             if status != "running":
                 stage["completedAt"] = _iso(utc_naive_now())
-            row.result_summary_json = _dump(summary)
+            # The terminal transition may have won while this stage was prepared.
+            session.execute(update(WorkspaceRunRecord).where(
+                WorkspaceRunRecord.id == run_id, WorkspaceRunRecord.status.in_(("queued", "running")),
+            ).values(result_summary_json=_dump(summary)))
 
-    def _mark_snapshot_quality(self, run_id: str, status: str, warnings: list[str]) -> None:
-        with self.db.session_scope() as session:
-            row = session.execute(select(WorkspaceDataSnapshotRecord).where(WorkspaceDataSnapshotRecord.run_id == run_id)).scalar_one_or_none()
-            if row:
-                row.quality_json = _dump({"status": status, "warnings": warnings})
+    @staticmethod
+    def _mark_snapshot_quality(snapshot, status, summary, error_message, warnings):
+        if status == "completed":
+            note = ("JEV classification uses closed daily bars; it does not include news or fundamentals."
+                    if summary.get("backend") == "jev"
+                    else "执行结束不等于数据质量已验证；实际覆盖与缺失见报告。")
+            quality = {"status": "unverified", "warnings": [note, *(warnings or [])]}
+        else:
+            quality = {"status": "degraded", "warnings": [error_message or "任务已取消或未完成。"]}
+        snapshot.quality_json = _dump(quality)
 
     def get_run(self, run_id: str) -> dict[str, Any]:
         with self.db.get_session() as session:
@@ -2262,23 +2379,51 @@ class WorkspaceService:
             if task_id:
                 statement = statement.where(WorkspaceRunRecord.task_id == task_id)
             rows = session.execute(statement).scalars().all()
-            by_run: dict[str, list] = {}
-            if rows:
-                saved = session.execute(select(WorkspaceArtifactRecord).where(
-                    WorkspaceArtifactRecord.run_id.in_([row.id for row in rows])
-                )).scalars().all()
-                for artifact in saved:
-                    by_run.setdefault(artifact.run_id, []).append(artifact)
-            items = [self._run_item(row, None, by_run.get(row.id, [])) for row in rows]
-            from src.services.workspace_report_history import annotate_report_history
-            annotate_report_history(items)
-            for item in items:
-                item["artifacts"] = []
-            return items
+            from src.services.workspace_report_history import run_listing
+            return run_listing(self, session, rows)
+
+    def _cache_run_listing(self, row, artifacts):
+        """Store only derived data, atomically with the final result. Never require it for reads."""
+        from src.services.workspace_report_history import listing_projection
+
+        try:
+            item = self._run_item(row, None, artifacts)
+            row.result_summary_json = _dump({**(item["resultSummary"] or {}), "_listing": listing_projection(item)})
+        except Exception:
+            # Indexing cannot turn a successful execution into a failure.
+            logger.exception("Could not prepare history summary for %s", row.id)
 
     @staticmethod
-    def _run_item(row: WorkspaceRunRecord, snapshot: Optional[WorkspaceDataSnapshotRecord], artifacts: list[WorkspaceArtifactRecord]) -> dict[str, Any]:
-        item = {"id": row.id, "taskId": row.task_id, "kind": row.task_kind, "status": row.status, "triggerType": row.trigger_type, "dataSnapshotId": row.data_snapshot_id, "taskSnapshot": _load(row.task_snapshot_json, {}), "resultSummary": _load(row.result_summary_json, None), "errorCode": row.error_code, "errorMessage": row.error_message, "cancelRequested": bool(row.cancel_requested), "startedAt": _iso(row.started_at), "completedAt": _iso(row.completed_at), "createdAt": _iso(row.created_at), "updatedAt": _iso(row.updated_at), "dataSnapshot": ({"id": snapshot.id, "asOf": _iso(snapshot.as_of), "sourceIds": _load(snapshot.source_ids_json, []), "sourceVersions": _load(snapshot.source_versions_json, {}), "quality": _load(snapshot.quality_json, {})} if snapshot else None), "artifacts": [{"id": item.id, "type": item.artifact_type, "title": item.title, "content": _load(item.content_json, {}), "text": item.content_text, "version": item.version, "createdAt": _iso(item.created_at)} for item in artifacts]}
+    def _run_item(row: WorkspaceRunRecord, snapshot: Optional[WorkspaceDataSnapshotRecord],
+                  artifacts: list[WorkspaceArtifactRecord], listing=None) -> dict[str, Any]:
+        summary = _load(row.result_summary_json, None)
+        if isinstance(summary, dict):
+            summary.pop("_listing", None)
+        else:
+            summary = None
+        item = {
+            "id": row.id, "taskId": row.task_id, "kind": row.task_kind, "status": row.status,
+            "triggerType": row.trigger_type, "dataSnapshotId": row.data_snapshot_id,
+            "taskSnapshot": _load(row.task_snapshot_json, {}), "resultSummary": summary,
+            "errorCode": row.error_code, "errorMessage": row.error_message,
+            "cancelRequested": bool(row.cancel_requested), "startedAt": _iso(row.started_at),
+            "completedAt": _iso(row.completed_at), "createdAt": _iso(row.created_at),
+            "updatedAt": _iso(row.updated_at),
+            "dataSnapshot": ({
+                "id": snapshot.id, "asOf": _iso(snapshot.as_of),
+                "sourceIds": _load(snapshot.source_ids_json, []),
+                "sourceVersions": _load(snapshot.source_versions_json, {}),
+                "quality": _load(snapshot.quality_json, {}),
+            } if snapshot else None),
+            "artifacts": [{
+                "id": artifact.id, "type": artifact.artifact_type, "title": artifact.title,
+                "content": _load(artifact.content_json, {}), "text": artifact.content_text,
+                "version": artifact.version, "createdAt": _iso(artifact.created_at),
+            } for artifact in artifacts],
+        }
+        if listing is not None:
+            item["outcome"] = dict(listing["outcome"])
+            return item
         item["artifacts"] = report_artifacts(row.task_kind, item["artifacts"])
         item["outcome"] = business_outcome(row.status, row.task_kind, item["artifacts"], formal=(
             row.trigger_type == "agent_tool" or bool((item["taskSnapshot"].get("config") or {}).get("strategyVersionId"))
@@ -2394,34 +2539,10 @@ class WorkspaceService:
     def list_market_subscriptions(self, market: Optional[str] = None) -> list[dict[str, Any]]:
         normalized_market = self._normalize_dashboard_market(market) if market else None
         with self.db.get_session() as session:
-            statement = select(WorkspaceMarketSubscriptionRecord).order_by(
-                WorkspaceMarketSubscriptionRecord.market,
-                WorkspaceMarketSubscriptionRecord.position,
-                WorkspaceMarketSubscriptionRecord.created_at,
-            )
-            if normalized_market:
-                statement = statement.where(WorkspaceMarketSubscriptionRecord.market == normalized_market)
-            rows = session.execute(statement).scalars().all()
-            return [self._market_subscription_item(session, row) for row in rows]
+            return [self._market_subscription_item(*card)
+                    for card in workspace_dashboard.subscriptions(session, normalized_market)]
 
-    def _market_subscription_item(self, session, row: WorkspaceMarketSubscriptionRecord) -> dict[str, Any]:
-        task = session.get(WorkspaceTaskRecord, row.task_id)
-        latest_run = session.execute(select(WorkspaceRunRecord).where(
-            WorkspaceRunRecord.task_id == row.task_id,
-        ).order_by(desc(WorkspaceRunRecord.created_at)).limit(1)).scalar_one_or_none()
-        latest_completed = session.execute(select(WorkspaceRunRecord).where(
-            WorkspaceRunRecord.task_id == row.task_id,
-            WorkspaceRunRecord.status == "completed",
-        ).order_by(desc(WorkspaceRunRecord.completed_at), desc(WorkspaceRunRecord.created_at)).limit(1)).scalar_one_or_none()
-        artifact = None
-        if latest_completed:
-            artifact = session.execute(select(WorkspaceArtifactRecord).where(
-                WorkspaceArtifactRecord.run_id == latest_completed.id,
-                WorkspaceArtifactRecord.artifact_type != "ExpertOpinion",
-            ).order_by(WorkspaceArtifactRecord.created_at).limit(1)).scalar_one_or_none()
-        schedules = session.execute(select(WorkspaceScheduleRecord).where(
-            WorkspaceScheduleRecord.task_id == row.task_id,
-        ).order_by(desc(WorkspaceScheduleRecord.updated_at))).scalars().all()
+    def _market_subscription_item(self, row, task, latest_run, artifact, snapshot_id, schedules):
         content = _load(artifact.content_json, {}) if artifact else None
         return {
             "id": row.id,
@@ -2434,13 +2555,13 @@ class WorkspaceService:
             "latestRun": self._market_run_status(latest_run),
             "latestArtifact": ({
                 "id": artifact.id,
-                "runId": latest_completed.id,
+                "runId": artifact.run_id,
                 "type": artifact.artifact_type,
                 "title": artifact.title,
-                "summary": self._artifact_summary(content, artifact.content_text),
+                "summary": self._artifact_summary(content, artifact.content_text, artifact.artifact_type),
                 "createdAt": _iso(artifact.created_at),
-                "dataSnapshotId": latest_completed.data_snapshot_id,
-            } if artifact and latest_completed else None),
+                "dataSnapshotId": snapshot_id,
+            } if artifact else None),
             "schedules": [self._schedule_item(schedule) for schedule in schedules],
             "createdAt": _iso(row.created_at),
             "updatedAt": _iso(row.updated_at),
@@ -2460,41 +2581,7 @@ class WorkspaceService:
             "createdAt": _iso(row.created_at),
         }
 
-    @classmethod
-    def _artifact_summary(cls, content: Any, text: Optional[str] = None) -> dict[str, Any]:
-        data = content if isinstance(content, dict) else {}
-        candidates = (
-            "summary", "conclusion", "analysisSummary", "investmentConclusion",
-            "recommendation", "stance", "overview", "content",
-        )
-        summary = ""
-        for key in candidates:
-            value = data.get(key)
-            if isinstance(value, str) and value.strip():
-                summary = value.strip()
-                break
-            if isinstance(value, dict):
-                nested = cls._artifact_summary(value)
-                if nested["text"]:
-                    summary = nested["text"]
-                    break
-        if not summary and text:
-            summary = re.sub(r"\s+", " ", re.sub(r"[#*`>|]", " ", text)).strip()
-        risks = data.get("risks") or data.get("risk") or data.get("keyRisks") or []
-        if isinstance(risks, str):
-            risks = [risks]
-        confidence = data.get("confidence")
-        if isinstance(confidence, (int, float)):
-            confidence = float(confidence)
-            if 1 < confidence <= 100:
-                confidence /= 100
-            if not 0 <= confidence <= 1:
-                confidence = None
-        return {
-            "text": summary[:320],
-            "risks": [str(item)[:160] for item in risks[:3]] if isinstance(risks, list) else [],
-            "confidence": confidence,
-        }
+    _artifact_summary = staticmethod(workspace_dashboard.artifact_summary)
 
     @staticmethod
     def _normalize_dashboard_market(value: Any) -> str:
@@ -2577,9 +2664,7 @@ class WorkspaceService:
             return self._schedule_item(row)
 
     def list_schedules(self) -> list[dict[str, Any]]:
-        with self.db.get_session() as session:
-            rows = session.execute(select(WorkspaceScheduleRecord).order_by(desc(WorkspaceScheduleRecord.updated_at))).scalars().all()
-            return [self._schedule_item(row) for row in rows]
+        return workspace_dispatch.list_schedules(self)
 
     def update_schedule(self, schedule_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self.db.session_scope() as session:
@@ -2651,11 +2736,11 @@ class WorkspaceService:
 
     def run_due_schedules(self, now: Optional[datetime] = None) -> list[str]:
         now = now or utc_naive_now()
-        claimed: list[tuple[str, str, str]] = []
+        claimed = []
         with self.db.session_scope() as session:
             rows = session.execute(select(WorkspaceScheduleRecord).where(
                 WorkspaceScheduleRecord.enabled.is_(True), WorkspaceScheduleRecord.next_run_at <= now,
-                or_(WorkspaceScheduleRecord.claimed_at.is_(None), WorkspaceScheduleRecord.claimed_at < now - timedelta(minutes=10)),
+                or_(WorkspaceScheduleRecord.claimed_at.is_(None), WorkspaceScheduleRecord.claimed_at < now - workspace_dispatch.LEASE),
             ).order_by(WorkspaceScheduleRecord.next_run_at).limit(20)).scalars().all()
             for row in rows:
                 token = uuid.uuid4().hex
@@ -2668,45 +2753,26 @@ class WorkspaceService:
                     WorkspaceScheduleRecord.next_run_at == row.next_run_at,
                     WorkspaceScheduleRecord.next_run_at <= now,
                     or_(WorkspaceScheduleRecord.claimed_at.is_(None),
-                        WorkspaceScheduleRecord.claimed_at < now - timedelta(minutes=10)),
+                        WorkspaceScheduleRecord.claimed_at < now - workspace_dispatch.LEASE),
                 ).values(claim_token=token, claimed_at=now, next_run_at=next_run)
                     .execution_options(synchronize_session=False)).rowcount
                 if changed:
-                    claimed.append((row.id, row.task_id, token))
-        run_ids = []
-        for schedule_id, task_id, token in claimed:
-            try:
-                run = self.create_run(task_id, trigger_type="schedule")
-                run_ids.append(run["id"])
-                with self.db.session_scope() as session:
-                    session.execute(update(WorkspaceScheduleRecord).where(
-                        WorkspaceScheduleRecord.id == schedule_id,
-                        WorkspaceScheduleRecord.claim_token == token,
-                    ).values(last_run_at=now, last_run_id=run["id"], claim_token=None, claimed_at=None))
-            except Exception:  # noqa: BLE001 - one plan must not block all plans.
-                logger.exception("Failed to launch workspace schedule %s", schedule_id)
-                with self.db.session_scope() as session:
-                    session.execute(update(WorkspaceScheduleRecord).where(
-                        WorkspaceScheduleRecord.id == schedule_id,
-                        WorkspaceScheduleRecord.claim_token == token,
-                    ).values(claim_token=None, claimed_at=None))
-        return run_ids
+                    claim = workspace_dispatch.register(session, row, token, now)
+                    if claim:
+                        claimed.append(claim)
+            claimed.extend(workspace_dispatch.claim_retries(session, now))
+        return workspace_dispatch.launch(self, claimed)
 
     def reconcile_interrupted_runs(self) -> int:
         with self.db.session_scope() as session:
-            rows = session.execute(select(WorkspaceRunRecord).where(WorkspaceRunRecord.status.in_(["queued", "running"]))).scalars().all()
-            for row in rows:
-                row.status, row.error_code = "failed", "runtime_restarted"
-                row.error_message = "服务重启中断了进程内任务，请重新运行。"
-                row.completed_at, row.updated_at = utc_naive_now(), utc_naive_now()
-                summary = _load(row.result_summary_json, {})
-                for stage in summary.get("stages", []):
-                    if stage.get("status") == "running":
-                        stage.update(status="failed", completedAt=_iso(row.completed_at))
-                row.result_summary_json = _dump(summary)
-                from src.services.workspace_discussion import publish_chat_reply
-                publish_chat_reply(session, row)
-            return len(rows)
+            workspace_dispatch.interrupt(session)
+            run_ids = session.scalars(select(WorkspaceRunRecord.id).where(
+                WorkspaceRunRecord.status.in_(["queued", "running"]),
+            )).all()
+        return sum(self._finish_run(
+            run_id, "failed", error_code="runtime_restarted",
+            error_message="服务重启中断了进程内任务，请检查已生成成果后手动运行。",
+        ) for run_id in run_ids)
 
 
 class WorkspaceSchedulerService:

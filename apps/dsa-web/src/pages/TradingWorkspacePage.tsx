@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../utils/visiblePolling";
 import { recordTime } from "../utils/portfolioTiming";
 import { localizedStockName } from "../utils/markets";
 import { PortfolioDetailWorkspace } from "../components/agent/PortfolioDetailWorkspace";
@@ -143,42 +144,67 @@ export default function TradingWorkspacePage() {
   const marketLabels = { CRYPTO: `${uiLiteral("加密货币")} · USDT`, CN: `${uiLiteral("A 股")} · CNY`, HK: `${uiLiteral("港股")} · HKD`, US: `${uiLiteral("美股")} · USD`, TW: `${uiLiteral("台股")} · TWD`, JP: `${uiLiteral("日股")} · JPY`, KR: `${uiLiteral("韩股")} · KRW` };
 
   useEffect(() => {
-    if (legacy) return;
+    if (legacy || sourceView || creating) return;
     let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const load = async () => {
+    let previous: Portfolio | null = null;
+    let catalogAt = 0;
+    let detailAt = 0;
+    const stop = pollWhileVisible(async reason => {
       try {
-        const [list, selected, saved, runtime] = await Promise.allSettled([
+        const refreshCatalog = reason !== "timer" || Date.now() - catalogAt >= 30000;
+        // Comparison data can change without a change to this account's own summary.
+        const fetchDetail = !previous || reason !== "timer" || previous.busy ||
+          Date.now() - detailAt >= 300000 || (previous.id < 0 && previous.status === "running");
+        const [list, initial, saved, runtime] = await Promise.allSettled([
           portfoliosApi.list(),
-          id ? portfoliosApi.detail(id) : Promise.resolve(null),
-          portfoliosApi.definitions(),
-          portfoliosApi.runtimeStatus?.(),
+          id && fetchDetail ? portfoliosApi.detail(id) : undefined,
+          refreshCatalog ? portfoliosApi.definitions() : undefined,
+          refreshCatalog ? portfoliosApi.runtimeStatus?.() : undefined,
         ]);
-        if (alive) {
-          if (runtime.status === 'fulfilled') {
-            setRuntimeUnavailable(Boolean(runtime.value?.configured && !runtime.value.available));
-          }
-          if (list.status === 'fulfilled') setItems(list.value);
-          if (saved.status === 'fulfilled') setDefinitions(saved.value);
-          if (selected.status === 'fulfilled') setDetail(selected.value);
-          else if (isAxiosError(selected.reason) && [403, 404].includes(selected.reason.response?.status ?? 0)) setDetail(null);
-          setLoadError([list, selected, saved, runtime].flatMap(result => result.status === 'rejected' ? [failure(result.reason)] : []).join(' '));
+        if (!alive) return;
+        if (refreshCatalog && saved.status === "fulfilled" && runtime.status === "fulfilled") {
+          catalogAt = Date.now();
         }
+        if (refreshCatalog && runtime.status === "fulfilled") {
+          setRuntimeUnavailable(Boolean(runtime.value?.configured && !runtime.value.available));
+        }
+        if (list.status === "fulfilled") setItems(list.value);
+        if (saved.status === "fulfilled" && saved.value) setDefinitions(saved.value);
+
+        // Account summaries omit the daily ledger and model transcripts. Use
+        // them to detect an external update before pulling the full history.
+        const rows = list.status === "fulfilled" ? list.value : [];
+        const summary = rows.find(row => row.id === id);
+        let selected = initial;
+        if (id && !fetchDetail && previous && (!summary || summary.status !== previous.status ||
+          summary.busy !== previous.busy || summary.lastDate !== previous.lastDate ||
+          summary.versionId !== previous.versionId || summary.error !== previous.error ||
+          summary.nextCheck !== previous.nextCheck)) {
+          [selected] = await Promise.allSettled([portfoliosApi.detail(id)]);
+          if (!alive) return;
+        }
+        if (selected.status === "fulfilled") {
+          if (selected.value) {
+            previous = selected.value;
+            detailAt = Date.now();
+          }
+          if (selected.value || !id) setDetail(previous);
+        } else {
+          previous = null;
+          if (isAxiosError(selected.reason) && [403, 404].includes(selected.reason.response?.status ?? 0)) setDetail(null);
+        }
+        const errors = [list, selected, saved, runtime].flatMap(result => result.status === "rejected" ? [failure(result.reason)] : []);
+        setLoadError(errors.join(" "));
+        const active = id ? previous?.busy || previous?.status === "running" : rows.some(row => row.busy);
+        return active || errors.length ? 5000 : 30000;
       } catch (e) {
         if (alive) setLoadError(failure(e));
       } finally {
-        if (alive) {
-          setLoading(false);
-          timer = setTimeout(load, 5000);
-        }
+        if (alive) setLoading(false);
       }
-    };
-    void load();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [id, legacy, refresh]);
+    }, 30000);
+    return () => { alive = false; stop(); };
+  }, [id, legacy, refresh, sourceView, creating]);
   const sourceSession = params.get("sourceSession");
   useEffect(() => {
     if (!sourceSession) return;

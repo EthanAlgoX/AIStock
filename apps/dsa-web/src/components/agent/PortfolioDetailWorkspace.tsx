@@ -15,6 +15,13 @@ import { PortfolioResearchPanel } from "./PortfolioResearchPanel";
 import { SourceEvolutionPanel } from "./SourceEvolutionPanel";
 import { PortfolioRunExplanation } from "./PortfolioRunExplanation";
 
+const replayReasons = {
+  awaiting_market_close: "下一交易日尚未收盘，收盘后可继续回放。",
+  remaining_sessions: "仍有交易日待记账，可继续回放。",
+  calendar_unavailable: "交易日历暂不可用，无法确认剩余交易日。",
+  no_sessions: "所选区间内没有交易日。",
+};
+
 const panels = [
   ["performance", "表现"],
   ["executions", "成交与持仓"],
@@ -47,6 +54,7 @@ export function PortfolioDetailWorkspace({
   const t = useUiLiteral();
   const { language } = useUiLanguage();
   const [date, setDate] = useState("");
+  const [constraintLimit, setConstraintLimit] = useState(10);
   const active = panels.some(([key]) => key === panel) ? panel : "performance";
   const timing = portfolioTiming(p);
   const external = Boolean(p.config.externalRuntime);
@@ -59,13 +67,38 @@ export function PortfolioDetailWorkspace({
   const snapshotKnown = !external || p.externalEvidence?.positions != null;
   const decisions = objectRows(p.externalEvidence?.decisions ?? []);
   const roundTrips = objectRows(p.externalEvidence?.trades ?? []);
-  const rejects = (p.days ?? []).flatMap((day) =>
+  const pending = p.mode === "backtest" && p.status !== "completed" ? p.evaluation : undefined;
+  const explanation = pending?.pendingReason && replayReasons[pending.pendingReason];
+  const executionDays = active === "executions" ? p.days ?? [] : [];
+  const constraints = executionDays.flatMap(day =>
+    (day.executionConstraints ?? []).map(row => ({ ...row, date: day.date })),
+  ).reverse();
+  const rejects = executionDays.flatMap((day) =>
     day.trades
       .filter((row) => row.status !== "filled")
       .map((row) => ({ ...row, date: day.date })),
   );
   return (
     <div>
+      {(explanation || pending?.expectedLastDate) && (
+        <p className="mb-3 text-xs leading-5 text-secondary-text">
+          {explanation && t(explanation)}
+          {pending?.expectedLastDate && <> {t("预期最后交易日")} <time dateTime={pending.expectedLastDate}>{recordTime(pending.expectedLastDate)}</time></>}
+        </p>
+      )}
+      {!!p.historicalReview?.length && (
+        <section className="mb-4 rounded-lg border border-warning/40 p-3 text-sm">
+          <h3 className="font-medium text-warning">{t("历史成交待复核")} · {p.historicalReview.length}</h3>
+          <p className="mt-1 text-secondary-text">{t("以下标的在信号日已退出候选池，下一交易日仍有买入成交。原记录未改。")}</p>
+          <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto tabular-nums">
+            {p.historicalReview.map((row, index) => (
+              <li key={`${row.date}-${row.code}-${index}`}>
+                {recordTime(row.date)} · {row.code} · {t("买入数量")} {fmt(row.quantity)} · {t("信号日")} {recordTime(row.signalDate)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {!compact || active === "evidence" ? (
         <>
           <dl className="grid grid-cols-2 gap-4 border-y border-border py-4 text-sm lg:grid-cols-4">
@@ -228,6 +261,27 @@ export function PortfolioDetailWorkspace({
               <PortfolioExecutionLedger portfolio={p} />
             ) : (
               <SourceBacktestTrades rows={roundTrips} />
+            )}
+            {!!constraints.length && (
+              <section className="mt-5">
+                <h3 className="font-semibold">{t("持仓数量限制")} · {constraints.length}</h3>
+                <ul className="mt-2 divide-y divide-border">
+                  {constraints.slice(0, constraintLimit).map(row => (
+                    <li key={`${row.date}-${row.code}`} className="py-2 text-sm tabular-nums">
+                      {recordTime(row.date)} · {row.code} · {t("目标持仓量")} {fmt(row.requestedQuantity)} · {t("允许持仓量")} {fmt(row.allowedQuantity)}
+                      <p className="mt-1 text-xs text-secondary-text">
+                        {row.reasonCode === "reduce_only" && row.maxQuantity != null
+                          ? t("信号日已退出候选池，持仓只减不增。") : row.reason}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+                {constraints.length > constraintLimit && (
+                  <button type="button" className="btn-secondary mt-2" onClick={() => setConstraintLimit(value => value + 50)}>
+                    {t("显示更多限制记录")}
+                  </button>
+                )}
+              </section>
             )}
             {!!rejects.length && (
               <section className="mt-5">

@@ -177,3 +177,27 @@ def test_provision_failure_preserves_legacy_singleton(stores):
         with pytest.raises(WorkspaceScopeError):
             DatabaseManager.open_workspace('sqlite:///:memory:', uuid4().hex)
     assert DatabaseManager.get_instance() is root
+
+
+def test_legacy_history_cache_isolated_for_same_run_id_and_revision(stores):
+    from datetime import datetime
+    import json
+    from src.storage import WorkspaceArtifactRecord, WorkspaceRunRecord
+
+    _, first, second = stores
+    for db, candidates in ((first, []), (second, [{"code": "600519"}])):
+        with workspace_scope(db), db.session_scope() as session:
+            session.add(WorkspaceTaskRecord(id="shared", name="test", task_kind="screening",
+                                            market="CN", objective="test"))
+            session.flush()
+            session.add(WorkspaceRunRecord(id="same-run", task_id="shared", task_kind="screening",
+                                           status="completed", trigger_type="agent_tool",
+                                           updated_at=datetime(2025, 1, 1)))
+            session.flush()
+            session.add(WorkspaceArtifactRecord(id="same-output", run_id="same-run", artifact_type="CandidateList",
+                                                title="screen", content_json=json.dumps({
+                                                    "status": "success", "result": {"candidates": candidates},
+                                                })))
+    for db, expected in ((first, "empty"), (second, "produced"), (first, "empty")):
+        with workspace_scope(db):
+            assert WorkspaceService(db).list_runs()[0]["outcome"]["status"] == expected

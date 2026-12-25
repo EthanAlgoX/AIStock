@@ -47,6 +47,13 @@ _REJECTED_ORDER_TEXT = {
     "ja": "資金不足または売買単位の制約により未約定。",
     "ko": "자금 또는 거래 단위 제한으로 미체결. ",
 }
+_REDUCE_ONLY_TEXT = {
+    "zh": "信号日未确认该标的可增仓，按只减仓上限调整目标，禁止增仓。",
+    "zh-TW": "訊號日未確認該標的可增倉，按只減倉上限調整目標，禁止增倉。",
+    "en": "The signal did not authorize an increase. The target was capped at the reduce-only limit.",
+    "ja": "シグナル日に買い増しが許可されていないため、保有数量の上限を適用しました。",
+    "ko": "신호일에 추가 매수가 승인되지 않아 보유 수량 상한을 적용했습니다.",
+}
 
 
 def metrics(days, initial, risk_free=0.0, periods=252):
@@ -151,6 +158,51 @@ def grid_rule_opinions(config, state, day, histories, candidates):
     return opinions
 
 
+def historical_review(days):
+    """Flag observed out-of-scope increases without changing fills or inferring missing snapshots."""
+    restricted, findings = {}, []
+    for day in days:
+        for trade in day.get("trades", []):
+            signal = trade.get("signalDate")
+            if (trade.get("status") == "filled" and trade.get("side") == "buy"
+                    and trade.get("code") in restricted.get(signal, ())
+                    and (trade.get("quantity") or 0) > 0):
+                findings.append(dict(signalDate=signal, date=day["date"], code=trade["code"],
+                                     quantity=trade["quantity"]))
+        snapshot = day.get("universe")
+        candidates = snapshot.get("candidates") if isinstance(snapshot, dict) else None
+        if not isinstance(candidates, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("code"), str) and item["code"]
+            for item in candidates
+        ):
+            continue
+        held = {item["code"] for item in day.get("holdings", [])
+                if item.get("code") and (item.get("quantity") or 0) > 0}
+        restricted[day["date"]] = held - {item["code"] for item in candidates}
+    return findings
+
+
+def _reduce_only_codes(config, state, pending):
+    """Honor the signal-day constraint even when replaying an older saved plan."""
+    if pending.get('reduceOnly') is not None:
+        return pending['reduceOnly']
+    candidates = (state.get('universe') or {}).get('candidates')
+    if (candidates is None and config.get('scopeRefresh', 'snapshot') == 'snapshot'
+            and config.get('universeHistory', 'frozen') == 'frozen'):
+        candidates = (config.get('universe') or {}).get('candidates')
+    if candidates is not None:
+        return pending['weights'].keys() - {c['code'] for c in candidates}
+    if config.get('engine') != 'agent':
+        return ()
+    # When even the snapshot is unavailable, today's symbols mix held and
+    # approved stocks. Selection alone proves an entry, not an increase in a
+    # held position. A directional buy or a rule allocation is explicit.
+    approved = {c for c, direction in pending.get('directions', {}).items() if direction == 'buy'}
+    approved.update(c for c in pending.get('selected', ())
+                    if c not in state.get('positions', {}) or config.get('decisionBackend') == 'rules')
+    return pending['weights'].keys() - approved
+
+
 def step(config, state, day, history, benchmark_close):
     """Execute yesterday's intent at today's open, then form today's close opinions."""
     if (type(benchmark_close) not in {int, float} or not math.isfinite(benchmark_close)
@@ -159,6 +211,7 @@ def step(config, state, day, history, benchmark_close):
     cash = state["cash"]
     positions = {k: dict(v) for k, v in state.get("positions", {}).items()}
     trades, pending = [], state.get("pending")
+    constraints = {}
     rejected_prefix = (_REJECTED_ORDER_TEXT.get(config.get("reportLanguage"), _REJECTED_ORDER_TEXT["en"])
                        if config.get("decisionBackend") == "rules" else "资金或整手限制，未成交。")
     prices = {}
@@ -218,10 +271,33 @@ def step(config, state, day, history, benchmark_close):
             target = targets.get(code, 0)
             targets[code] = (held if direction == 'hold' else max(held, target)
                              if direction == 'buy' else min(held, target))
+        # The close-weight check alone cannot prevent buying after a gap down.
+        ceilings = pending.get('maxQuantities', {})
+        restricted = set(_reduce_only_codes(config, state, pending)).union(ceilings)
+        for code, target in targets.items():
+            if code not in restricted:
+                continue
+            held = positions.get(code, {}).get('quantity', 0)
+            ceiling = ceilings.get(code, held)
+            if (type(ceiling) not in {int, float} or not math.isfinite(ceiling) or ceiling < 0
+                    or (code in ceilings and config.get('market') != 'CRYPTO' and ceiling % config['lotSize'])):
+                raise ValueError(f'{code} 信号日持仓上限无效，未记账。')
+            allowed = min(ceiling, held)
+            if target > allowed:
+                targets[code] = allowed
+                constraints[code] = dict(
+                    code=code, signalDate=pending['date'], requestedQuantity=target,
+                    heldQuantity=held, maxQuantity=ceilings.get(code), allowedQuantity=allowed,
+                    reasonCode='reduce_only',
+                    reason=_REDUCE_ONLY_TEXT.get(config.get('reportLanguage'), _REDUCE_ONLY_TEXT['en']),
+                )
         for code in list(positions):
             quantity = positions[code]['quantity'] - targets.get(code, 0)
             if quantity > 0:
-                trade(code, 'sell', quantity, pending['reasons'][code])
+                reason = pending['reasons'][code]
+                if code in constraints:
+                    reason += ' ' + constraints[code]['reason']
+                trade(code, 'sell', quantity, reason)
         for code, target in targets.items():
             wanted = target - positions.get(code, {}).get('quantity', 0)
             price = prices[code]['open'] * (1 + config['slippageRate']) * (1 + config['commissionRate'])
@@ -311,6 +387,7 @@ def step(config, state, day, history, benchmark_close):
         holdings=holdings,
         opinions=opinions,
         trades=trades,
+        executionConstraints=list(constraints.values()),
         tradedValue=sum(t["gross"] for t in trades),
         benchmarkReturn=benchmark_close / base - 1 if base else None,
         dailyReturn=equity / state.get("equity", config["initialCash"]) - 1,

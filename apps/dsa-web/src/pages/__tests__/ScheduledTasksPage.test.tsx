@@ -163,6 +163,39 @@ describe("ScheduledTasksPage", () => {
     expect(screen.getByRole("textbox", { name: "计划名称" })).toBeVisible();
   });
 
+  it.each([
+    ["retrying", "等待重试"], ["skipped", "已跳过"], ["failed", "调度失败"], ["interrupted", "调度中断"],
+  ] as const)("shows the current %s dispatch separately from the prior run", async (status, label) => {
+    const dueAt = "2026-09-03T10:30:00Z";
+    const retryAt = "2026-09-03T10:31:00Z";
+    schedules.push(workspaceScheduleFixture({
+      lastRunAt: "2026-09-02T10:30:00Z", lastRunId: "prior-run", nextRunAt: "2026-09-04T10:30:00Z",
+      lastDispatch: { dueAt, status, attempts: 2, retryAt: status === "retrying" ? retryAt : null,
+        message: "本次调度未能启动", errorCode: "busy", runId: null },
+    }));
+    renderPage();
+    expect(await screen.findByText(label)).toBeVisible();
+    expect(screen.getByText("本次调度未能启动")).toBeVisible();
+    expect(screen.getByText("尝试次数 2")).toBeVisible();
+    expect(document.querySelector(`time[datetime="${dueAt}"]`)).toHaveTextContent("2026/9/3 18:30:00");
+    expect(Boolean(document.querySelector(`time[datetime="${retryAt}"]`))).toBe(status === "retrying");
+    expect(screen.getByRole("link", { name: "查看上次运行" })).toHaveAttribute("href", "/runs/prior-run");
+    expect(screen.queryByRole("link", { name: "查看本次运行详情" })).not.toBeInTheDocument();
+  });
+
+  it("refreshes a claimed dispatch and links to its new run ahead of the older lastRunId", async () => {
+    const dispatch = { dueAt: "2026-09-02T10:30:00Z", attempts: 1, retryAt: null, message: null, errorCode: null };
+    schedules.push(workspaceScheduleFixture({
+      lastRunId: "prior-run", lastDispatch: { ...dispatch, status: "claimed", runId: null },
+    }));
+    renderPage();
+    expect(await screen.findByText("启动中…")).toBeVisible();
+    schedules[0].lastDispatch = { ...dispatch, status: "launched", runId: "new-run" };
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByRole("link", { name: "查看本次运行详情" })).toHaveAttribute("href", "/runs/new-run");
+    expect(screen.queryByRole("link", { name: "查看上次运行" })).not.toBeInTheDocument();
+  });
+
   it("guards pending registration and retries only the failed schedule for an unchanged task", async () => {
     let reject!: (reason: Error) => void;
     api.createSchedule.mockReturnValueOnce(new Promise((_resolve, value) => { reject = value; }));

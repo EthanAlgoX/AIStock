@@ -117,6 +117,31 @@ describe("TradingWorkspacePage", () => {
     expect(screen.getByText("experts:1")).toBeInTheDocument();
   });
 
+  it.each(["new", "linked"])("creates an independent %s proposal even if the latest task is scheduled", async (entry) => {
+    task = workspaceTaskFixture({
+      id: "scheduled-task", kind: "trading", name: "定时策略", subject: { universeMode: "watchlist" },
+    });
+    const source = workspaceRunFixture(workspaceTaskFixture({ kind: "screening" }), { id: "new-source" });
+    api.runHistory.mockResolvedValue({ items: [source], total: 1 });
+    render(<MemoryRouter initialEntries={[entry === "linked" ? "/trading?sourceRun=new-source" : "/trading?view=reports"]}>
+      <TradingWorkspacePage />
+    </MemoryRouter>);
+    if (entry === "new") fireEvent.click(screen.getByRole("button", { name: "新建交易推演" }));
+    await waitFor(() => expect(screen.getByLabelText("策略名称")).toHaveValue("定时策略"));
+    fireEvent.change(screen.getByLabelText("策略名称"), { target: { value: "另存策略" } });
+    const start = screen.getByRole("button", { name: "生成交易提案" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    await waitFor(() => expect(api.runTask).toHaveBeenCalledWith("trading-task"));
+    expect(api.createTask).toHaveBeenCalledWith(expect.objectContaining({
+      name: "另存策略",
+      subject: expect.objectContaining(entry === "linked"
+        ? { universeMode: "screening", sourceRunId: source.id }
+        : { universeMode: "watchlist" }),
+    }));
+    expect(api.updateTask).not.toHaveBeenCalled();
+  });
+
   it("restores a running simulation and does not mark it stopped before backend confirmation", async () => {
     task = workspaceTaskFixture({ kind: "trading", name: "后台模拟策略" });
     const run = workspaceRunFixture(task, { status: "running", completedAt: null });
@@ -233,7 +258,7 @@ describe("TradingWorkspacePage", () => {
   });
 
   it("keeps task restoration usable when the incoming source fails and reports the actual failed read", async () => {
-    task=workspaceTaskFixture({kind:"trading",name:"已保存的提案策略",objective:"冻结报告研究",subject:{universeMode:"screening",sourceRunId:"missing-source"}});
+    task=workspaceTaskFixture({kind:"trading",name:"已保存的提案策略",objective:"冻结报告研究",subject:{universeMode:"watchlist"}});
     api.getRun.mockRejectedValue(new Error("source missing"));
     render(<MemoryRouter initialEntries={["/trading?sourceRun=missing-source"]}><TradingWorkspacePage /></MemoryRouter>);
     await waitFor(()=>expect(screen.getByLabelText("策略名称")).toHaveValue("已保存的提案策略"));
@@ -242,6 +267,13 @@ describe("TradingWorkspacePage", () => {
     expect(screen.getByRole("button",{name:"生成交易提案"})).toBeDisabled();
     expect(screen.getByRole("button",{name:"保存交易策略"})).toBeDisabled();
     expect(api.createTask).not.toHaveBeenCalled();
+    api.getRun.mockResolvedValue(workspaceRunFixture(
+      workspaceTaskFixture({ kind: "screening", market: "HK" }), { id: "missing-source" },
+    ));
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "生成交易提案" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "港股香港模拟市场" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("选股来源")).toHaveValue("missing-source");
   });
 
   it("restores a completed screening source outside the recent directory page", async () => {
@@ -289,9 +321,45 @@ describe("TradingWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button",{name:"选择巴菲特专家"}));
     expect(screen.queryByText("交易策略已保存到后端工作区。")).not.toBeInTheDocument();
     expect(api.createTask).toHaveBeenCalledTimes(1);
-    expect(api.updateTask).toHaveBeenCalledWith("trading-task",expect.objectContaining({objective:"保存期间的新逻辑"}));
+    expect(api.updateTask).toHaveBeenCalledWith("trading-task",expect.objectContaining({objective:"保存期间的新逻辑", expectedVersion:1, requireUnscheduled:true}));
   });
 
+
+  it.each([
+    ["task_scheduled", "生成交易提案", "此策略已关联定时计划。请将当前配置另存为新任务。"],
+    ["task_version_conflict", "创建定时计划", "此策略已在其他页面更新。请将当前配置另存为新任务。"],
+  ])("requires explicit save-as after %s and never mutates the other task", async (code, action, warning) => {
+    render(<MemoryRouter><TradingWorkspacePage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "新建交易推演" }));
+    await screen.findByText("skills:2");
+    fillStrategy();
+    const save = screen.getByRole("button", { name: "保存交易策略" });
+    fireEvent.click(save);
+    await screen.findByText("交易策略已保存到后端工作区。");
+    fireEvent.change(screen.getByLabelText("交易逻辑"), { target: { value: "第二版" } });
+    fireEvent.click(save);
+    await screen.findByText("交易策略已保存到后端工作区。");
+    expect(api.updateTask).toHaveBeenCalledWith("trading-task", expect.objectContaining({
+      expectedVersion: 1, requireUnscheduled: true,
+    }));
+    fireEvent.change(screen.getByLabelText("交易逻辑"), { target: { value: "保留此草稿" } });
+    api.updateTask.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: { code } } } });
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(await screen.findByText(warning)).toBeVisible();
+    expect(api.updateTask).toHaveBeenLastCalledWith("trading-task", expect.objectContaining({
+      expectedVersion: 2, requireUnscheduled: true,
+    }));
+    expect(api.runTask).not.toHaveBeenCalled();
+    expect(api.createTask).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "生成交易提案" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "创建定时计划" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "另存为新任务" }));
+    await screen.findByText("交易策略已保存到后端工作区。");
+    expect(api.createTask).toHaveBeenCalledTimes(2);
+    expect(api.createTask).toHaveBeenLastCalledWith(expect.objectContaining({ objective: "保留此草稿" }));
+    expect(api.updateTask).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(warning)).toBeNull();
+  });
 
   it("rejects a running screening report as a frozen proposal source", async () => {
     task=workspaceTaskFixture({kind:"trading",subject:{universeMode:"screening",sourceRunId:"pending-source"}});

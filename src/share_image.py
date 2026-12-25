@@ -20,8 +20,6 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-import markdown2
-
 
 PROJECT_URL = "https://github.com/ZhuLinsen/daily_stock_analysis"
 from src.core.market_review_locale import MARKET_NAMES
@@ -1867,6 +1865,8 @@ def _section_html(title: str, icon: str, content: str, class_name: str = "") -> 
 
 
 def _render_markdown_fragment(markdown_text: str) -> str:
+    import markdown2
+
     return markdown2.markdown(
         markdown_text,
         extras=["tables", "fenced-code-blocks", "break-on-newline", "cuddled-lists"],

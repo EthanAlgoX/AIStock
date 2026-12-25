@@ -815,3 +815,34 @@ it('keeps legacy external-runtime deletion terms when no frozen-source contract 
   expect(within(dialog).getByRole('button',{name:'停止并删除'})).toBeVisible();
   expect(screen.queryByRole('button',{name:'隐藏来源版本'})).not.toBeInTheDocument();
 });
+
+it("checks the idle account summary before refreshing its ledger and suspends hidden polling", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const completed = { ...detail, mode: "backtest", status: "completed", busy: false };
+  api.detail.mockResolvedValue(completed);
+  api.list.mockResolvedValue([completed]);
+  const view = render(<MemoryRouter initialEntries={["/trading?portfolio=1"]}><TradingWorkspacePage /></MemoryRouter>);
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+    expect(api.list).toHaveBeenCalledTimes(3);
+    expect(api.detail).toHaveBeenCalledTimes(1);
+    api.list.mockResolvedValue([{ ...completed, busy: true }]);
+    api.detail.mockResolvedValue({ ...completed, busy: true });
+    await act(async () => { await vi.advanceTimersByTimeAsync(35000); });
+    expect(api.detail).toHaveBeenCalledTimes(3);
+    expect(api.definitions).toHaveBeenCalledTimes(4);
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(120000); });
+    expect(api.list).toHaveBeenCalledTimes(5);
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(api.list).toHaveBeenCalledTimes(6);
+    expect(api.detail).toHaveBeenCalledTimes(4);
+  } finally {
+    view.unmount();
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
