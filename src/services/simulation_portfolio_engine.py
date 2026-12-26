@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import math
+import re
 import statistics
 from src.services.strategy_validation_service import StrategyValidationService
 
@@ -32,6 +33,29 @@ BENCHMARKS = {
     "HK": ("02800", "恒生指数 ETF（价格代理）", "HKD"),
 }
 GRID_RULE_VERSION = "high_volume_volatility_grid:v1"
+
+
+def normalize_portfolio_symbols(market: str, symbols: list[str]) -> list[str]:
+    """Use the same canonical codes and validation for previews and saved portfolios."""
+    from src.agent.tools.execution import _normalize_tool_stock_code
+    from src.market_context import detect_market
+    from src.services.market_symbol_utils import get_suffix_market
+
+    codes = list(dict.fromkeys(_normalize_tool_stock_code(symbol) for symbol in symbols))
+    if not 1 <= len(codes) <= 12:
+        raise ValueError("请配置 1–12 个同市场股票代码；名称请先在个股研究中确认代码。")
+    for code in codes:
+        # detect_market defaults to CN even for incomplete codes such as "123".
+        if not (
+            get_suffix_market(code)
+            or (market == "CRYPTO" and re.fullmatch(r"[A-Z0-9]{2,16}USDT", code))
+            or re.fullmatch(r"(?:[0-9]{6}|HK[0-9]{5}|[A-Z]{1,5}(?:[.-][A-Z]{1,2})?)", code)
+        ):
+            raise ValueError("股票代码格式不正确")
+        if detect_market(code).upper() != market:
+            raise ValueError("股票池与所选市场不一致，请调整股票或市场。")
+    return codes
+
 
 _GRID_TEXT = {
     "zh": ("量比", "区间波动", "档位", "目标仓位", "未达量价门槛", "持仓或资金上限", "不在当日候选范围", "日线不足或无效，未生成规则决策"),

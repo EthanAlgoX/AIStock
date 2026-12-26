@@ -89,6 +89,15 @@ describe('PlatformSettingsPage', () => {
     save.mockResolvedValue({ success: true });
   });
 
+  it('focuses channel setup on entry from the assistant and clears the shortcut on tab switch', () => {
+    renderPage('/settings?tab=model&setup=channels');
+    expect(screen.getByRole('link', { name: '返回投研助理' })).toHaveAttribute('href', '/overview');
+    expect(document.activeElement).toHaveAttribute('id', 'setup-channels');
+    fireEvent.click(screen.getByRole('button', { name: /安全与部署/ }));
+    expect(screen.getByTestId('settings-route')).toHaveTextContent('/settings?tab=system');
+    expect(screen.queryByText('配置模型')).not.toBeInTheDocument();
+  });
+
   it('shows only current platform settings and sends data configuration to Data Center', () => {
     renderPage();
 

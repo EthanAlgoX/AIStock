@@ -18,7 +18,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { workspaceApi, type WorkspaceRun, type WorkspaceSkill } from "../api/workspace";
 import { useWorkspaceRun } from "../hooks/useWorkspaceRun";
-import { strategyWorkspaceApi } from "../api/strategyWorkspace";
+import { loadResearchStrategies } from "../api/researchStrategies";
 import { strategyDraftsApi } from "../api/strategyDrafts";
 import WorkflowArtifact from "../components/agent/WorkflowArtifact";
 import { visibleWorkspaceArtifacts, workspaceRunLabel } from "../utils/workspaceOutcome";
@@ -204,17 +204,7 @@ export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarte
 
   useEffect(() => {
     let active = true;
-    void strategyWorkspaceApi.listStrategies().then(async (items) => {
-      if (!active) return;
-      const available = items.filter((item) => item.productRole !== "kernel"
-        && item.currentPublishedVersionId && item.kernelExecutionStatus === "ready"
-        && (item.currentStrategyPurpose === "research_report" || (mode === "screening" && item.currentStrategyPurpose === "candidate_screening")));
-      const configured = await Promise.all(available.map(async (item) => {
-        const version = await strategyWorkspaceApi.getVersion(item.currentPublishedVersionId!);
-        const parameters = version.decisionPolicy?.packageParameters;
-        const fixedSkills = parameters && typeof parameters === "object" && "skills" in parameters ? parameters.skills : [];
-        return { ...item, market: version.screeningPolicy?.market || "", fixedSkillIds: Array.isArray(fixedSkills) ? fixedSkills.filter((id): id is string => typeof id === "string") : [] };
-      }));
+    void loadResearchStrategies(mode).then((configured) => {
       if (active) setWorkflows(configured);
     }).catch(() => { if (active) setWorkflowError("策略目录读取失败，请刷新后重试。"); })
       .finally(() => { if (active) setWorkflowsLoading(false); });

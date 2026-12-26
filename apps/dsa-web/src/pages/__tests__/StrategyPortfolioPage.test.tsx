@@ -236,6 +236,34 @@ it.each([
   },
 );
 
+it("validates date order and duration beside the controls and clears errors on correction", async () => {
+  api.definitions.mockResolvedValue([{ id: 7, name: "已保存规则", config }]);
+  render(<MemoryRouter initialEntries={["/trading?strategy=7"]}><TradingWorkspacePage /></MemoryRouter>);
+  fireEvent.click(await screen.findByRole("button", { name: "历史回测" }));
+  const form = within(screen.getByRole("form", {name: "验证参数"}));
+  const submit = form.getByRole("button", {name: "确认并开始验证"});
+  const start = form.getByLabelText("回测开始");
+  const end = form.getByLabelText("回测结束");
+  fireEvent.change(start, {target: {value: "2025-02-14"}});
+  fireEvent.change(end, {target: {value: "2025-02-10"}});
+  fireEvent.click(submit);
+  expect(form.getByRole("alert")).toHaveTextContent("回测结束日期必须晚于开始日期");
+  fireEvent.change(start, {target: {value: "2020-02-10"}});
+  expect(form.queryByRole("alert")).toBeNull();
+  fireEvent.click(submit);
+  expect(form.getByRole("alert")).toHaveTextContent("730 天");
+  fireEvent.change(end, {target: {value: "2099-01-01"}});
+  fireEvent.click(submit);
+  expect(form.getByRole("alert")).toHaveTextContent("不能晚于所选市场的今天");
+  expect(api.createValidation).not.toHaveBeenCalled();
+  fireEvent.change(end, {target: {value: "2020-02-14"}});
+  api.createValidation.mockRejectedValueOnce(new Error("日历服务不可用"));
+  fireEvent.click(submit);
+  expect(await form.findByRole("alert")).toHaveTextContent("日历服务不可用");
+  fireEvent.change(end, {target: {value: "2020-02-15"}});
+  expect(form.queryByRole("alert")).toBeNull();
+});
+
 it("continues the existing simulation when switching to continuous mode", async () => {
   api.definitions.mockResolvedValue([{ id: 7, name: "已保存规则", config }]);
   api.list.mockResolvedValue([{ ...detail, definitionId: 7 }]);
@@ -266,7 +294,7 @@ it("saves the selected Agent Skill and approved universe without launching", asy
   fireEvent.change(screen.getByLabelText("补充背景材料"), {target:{value:"偏好低换手"}});
   expect(screen.queryByText('交易 System Prompt')).not.toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("策略名称"), {target:{value:"Agent试验"}});
-  fireEvent.change(screen.getByLabelText("股票池（可选，名称或代码，最多 12 只）"), {target:{value:"英伟达"}});
+  fireEvent.change(screen.getByLabelText("股票池（名称或代码，最多 12 只）"), {target:{value:"英伟达"}});
   fireEvent.change(screen.getByLabelText("范围来源"), {target:{value:"fixed"}});
   fireEvent.click(screen.getByRole("button", {name:"预览股票范围"}));
   await screen.findByLabelText("范围预览");
@@ -283,7 +311,7 @@ it("saves a scope-only strategy with an empty optional pool while the name catal
   render(<MemoryRouter><WorkspaceSectionNav /><TradingWorkspacePage /></MemoryRouter>);
   fireEvent.click(screen.getByRole("button", {name:"配置策略"}));
   await screen.findByRole("option", {name:"价格策略"});
-  const poolInput = screen.getByLabelText("股票池（可选，名称或代码，最多 12 只）");
+  const poolInput = screen.getByLabelText("股票池（名称或代码，最多 12 只）");
   expect(poolInput).not.toBeRequired();
   expect(poolInput).toHaveValue("");
   expect(screen.getByLabelText("范围来源")).toHaveValue("fixed");
@@ -309,7 +337,7 @@ it("does not widen a holdings scope when its optional stock restriction has no i
   fireEvent.change(screen.getByLabelText("范围来源"), {target:{value:"holdings"}});
   fireEvent.change(screen.getByLabelText("持仓账户"), {target:{value:"1"}});
   fireEvent.click(await screen.findByRole("checkbox", {name:/NVDA/}));
-  fireEvent.change(screen.getByLabelText("股票池（可选，名称或代码，最多 12 只）"), {target:{value:"苹果"}});
+  fireEvent.change(screen.getByLabelText("股票池（名称或代码，最多 12 只）"), {target:{value:"苹果"}});
   fireEvent.click(screen.getByRole("button", {name:"预览股票范围"}));
   await screen.findByText(/填写的股票与所选持仓没有交集/);
   expect(api.previewUniverse).not.toHaveBeenCalled();
@@ -475,7 +503,7 @@ it('explains empty JEV fields and restores only JEV task defaults', async () => 
   api.previewUniverse.mockResolvedValue({id:11,market:'US',candidates:[{code:'NVDA'}],scope:{mode:'fixed',symbols:['NVDA']},source:'fixture'});
   api.saveDefinition.mockResolvedValue({id:4,name:'默认 JEV',config});
   fireEvent.change(screen.getByLabelText('策略名称'), { target: { value: '默认 JEV' } });
-  fireEvent.change(screen.getByLabelText('股票池（可选，名称或代码，最多 12 只）'), { target: { value: 'NVDA' } });
+  fireEvent.change(screen.getByLabelText('股票池（名称或代码，最多 12 只）'), { target: { value: 'NVDA' } });
   fireEvent.click(screen.getByRole('button', { name: '预览股票范围' }));
   await screen.findByLabelText('范围预览');
   fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
@@ -610,7 +638,22 @@ it('labels an interrupted historical validation separately from a ready run', as
   render(<MemoryRouter initialEntries={['/trading?portfolio=1']}><WorkspaceSectionNav /><TradingWorkspacePage /></MemoryRouter>);
   expect(await screen.findByText(/不代表完整回测/)).toBeVisible();
   expect(screen.getAllByText(/历史验证中断/).length).toBeGreaterThan(0);
+  expect(screen.getByRole('alert')).toHaveTextContent('timeout');
   expect(screen.getByRole('button', { name: '运行回测' })).toBeEnabled();
+});
+
+it('explains the missing calendar for a legacy failure without changing the saved error or completion state', async () => {
+  const interrupted = { ...structuredClone(detail), days: [], mode: 'backtest', status: 'ready', error: "name 'xcals' is not defined" };
+  api.list.mockResolvedValue([interrupted]);
+  api.detail.mockResolvedValue(interrupted);
+  render(<MemoryRouter initialEntries={['/trading?portfolio=1']}><TradingWorkspacePage /></MemoryRouter>);
+  const notice = await screen.findByRole('alert');
+  expect(notice).toHaveTextContent('交易日历未安装');
+  expect(notice).toHaveTextContent('exchange-calendars>=4.13.0');
+  expect(notice).toHaveTextContent('重启服务后重试');
+  expect(notice).not.toHaveTextContent('xcals');
+  expect(screen.getByText(/历史验证已中断/)).toBeVisible();
+  expect(interrupted.error).toBe("name 'xcals' is not defined");
 });
 
 it('saves crypto through the same strategy form, preview and definition API', async () => {
@@ -636,7 +679,7 @@ it('saves crypto through the same strategy form, preview and definition API', as
 it('requires an explicit crypto market change before previewing typed pairs', async () => {
   render(<MemoryRouter><WorkspaceSectionNav /><TradingWorkspacePage /></MemoryRouter>);
   fireEvent.click(screen.getByRole('button', {name:'配置策略'}));
-  fireEvent.change(screen.getByLabelText('股票池（可选，名称或代码，最多 12 只）'), {target:{value:'BTCUSDT'}});
+  fireEvent.change(screen.getByLabelText('股票池（名称或代码，最多 12 只）'), {target:{value:'BTCUSDT'}});
   fireEvent.click(screen.getByRole('button', {name:'预览股票范围'}));
   expect(await screen.findByRole('alert')).toHaveTextContent('请先将市场切换');
   expect(api.previewUniverse).not.toHaveBeenCalled();
@@ -766,6 +809,20 @@ it('never labels a live JEV account as retrospective model replay', async () => 
   expect(await screen.findByText(/实时行情模拟/)).toBeVisible();
   expect(screen.getByText('来源尚未提供完整周期合同，保留原始时间，不按日线解释。')).toBeVisible();
   expect(screen.queryByText('模型历史回放，不代表历史时点预测')).toBeNull();
+});
+
+it("links to saved strategies without validation records directly from the overview", async () => {
+  api.definitions.mockResolvedValue([
+    { id: 7, name: "已验证策略", config },
+    { id: 8, name: "新建未运行策略", config },
+  ]);
+  api.list.mockResolvedValue([{ ...detail, definitionId: 7 }]);
+  render(<MemoryRouter initialEntries={["/trading"]}><TradingWorkspacePage /></MemoryRouter>);
+  fireEvent.click(await screen.findByRole("link", { name: /查看未运行的策略 · 1/ }));
+  expect(screen.getByRole("button", { name: /新建未运行策略/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /已验证策略/ })).toBeNull();
+  fireEvent.click(screen.getByRole("link", { name: "查看全部策略" }));
+  expect(screen.getByRole("button", { name: /已验证策略/ })).toBeVisible();
 });
 
 it('keeps the overview free of a second strategy detail section',async()=>{

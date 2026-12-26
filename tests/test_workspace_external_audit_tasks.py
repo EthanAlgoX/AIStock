@@ -124,8 +124,12 @@ def test_normal_disabled_proposal_with_portfolio_id_remains_editable_and_schedul
     assert response.status_code == 200, response.text
     response = owner.post('/api/v1/workspace/schedules', json=schedule(task_id))
     assert response.status_code == 201, response.text
+    schedule_id = response.json()['id']
     assert owner.delete(f'/api/v1/workspace/tasks/{task_id}').status_code == 200
-    assert owner.get('/api/v1/workspace/schedules').json()[0]['enabled'] is False
+    assert owner.get('/api/v1/workspace/schedules').json() == []
+    assert owner.patch(f'/api/v1/workspace/schedules/{schedule_id}', json={'enabled': True}).status_code == 404
+    with DatabaseManager.get_instance().get_session() as session:
+        assert session.get(WorkspaceScheduleRecord, schedule_id).enabled is False
 
 
 def test_legacy_standalone_workflow_audit_is_distinct_from_normal_agent_tool_run(members, monkeypatch):

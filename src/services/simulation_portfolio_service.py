@@ -5,7 +5,6 @@ import json
 import hashlib
 import logging
 import math
-import re
 import uuid
 from src.repositories.simulation_audit_repo import event as audit_event
 from src.repositories import simulation_session_repo as execution_sessions
@@ -26,7 +25,7 @@ from src.storage import (
     utc_naive_now,
 )
 from src.services.simulation_portfolio_engine import (
-    TEMPLATES, BENCHMARKS, GRID_RULE_VERSION, historical_review, metrics, step,
+    TEMPLATES, BENCHMARKS, GRID_RULE_VERSION, historical_review, metrics, normalize_portfolio_symbols, step,
 )
 from src.services.jev_decision_service import JevInputBudgetExceeded
 from src.workspace_scope import ThreadPoolExecutor
@@ -128,17 +127,7 @@ class SimulationPortfolioService:
             raise ValueError('Agent 策略请先保存 Skill 和已确认范围，再创建验证。')
         if market not in BENCHMARKS or template not in {t["id"] for t in TEMPLATES} | {'agent'}:
             raise ValueError("不支持的市场或策略模板")
-        from src.agent.tools.execution import _normalize_tool_stock_code
-        from src.market_context import detect_market
-
-        from src.services.market_symbol_utils import get_suffix_market
-        symbols = list(dict.fromkeys(_normalize_tool_stock_code(s.strip()) for s in payload["symbols"]))
-        if not 1 <= len(symbols) <= 12 or any(
-            not (get_suffix_market(s) or (market == "CRYPTO" and re.fullmatch(r"[A-Z0-9]{2,16}USDT", s)) or re.fullmatch(r"(?:[0-9]{6}|HK[0-9]{5}|[A-Z]{1,5}(?:[.-][A-Z]{1,2})?)", s))
-            or detect_market(s).upper() != market
-            for s in symbols
-        ):
-            raise ValueError("请配置 1–12 个同市场股票代码；名称请先在个股研究中确认代码。")
+        symbols = normalize_portfolio_symbols(market, payload["symbols"])
         if market == 'CRYPTO' and payload['skillSnapshot']['id'] == 'crypto_btc_hold' and 'BTCUSDT' not in symbols:
             raise ValueError('BTC strategy requires BTCUSDT in the confirmed universe')
         if market != 'CRYPTO' and (payload['lotSize'] < 1 or int(payload['lotSize']) != payload['lotSize']):
@@ -324,6 +313,10 @@ class SimulationPortfolioService:
     def create(self, payload):
         config = self._prepare_config(payload)
         market, name = config["market"], config["name"]
+        # A backtest needs an exchange calendar even before fetching prices.
+        # Reject unavailable dependencies before committing an empty account.
+        if config["mode"] == "backtest" and config.get("engine") == "agent":
+            self._check_backtest_calendar(market)
         with self.db.session_scope() as session:
             if config.get('definitionId') is not None:
                 self._lock_definition(session, config['definitionId'])
@@ -560,6 +553,8 @@ class SimulationPortfolioService:
                 raise ValueError('固定规则策略已下线，历史记录仅供查看。请新建 Agent + 策略 Skill。')
             if action == "start" and row.mode != "paper":
                 raise ValueError("历史回测只能单次运行")
+            if action == "run" and row.mode == "backtest":
+                self._check_backtest_calendar(config["market"])
             if action in {"start", "run"}:
                 execution_sessions.ensure(session, row, explicit=row.status not in {"running", "paused"})
             if action == "start":
@@ -660,6 +655,14 @@ class SimulationPortfolioService:
             except Exception:
                 pass  # execute persists the calendar error and enforces the retry interval
             self.enqueue(portfolio_id, automatic=True)
+
+    @staticmethod
+    def _check_backtest_calendar(market):
+        if market == "CRYPTO":
+            return
+        from src.core.trading_calendar import MARKET_EXCHANGE, get_exchange_calendar
+
+        get_exchange_calendar(MARKET_EXCHANGE[market.lower()])
 
     @staticmethod
     def _last_closed(market):

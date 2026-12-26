@@ -181,6 +181,11 @@ export function extractErrorPayloadText(data: unknown): string | null {
   }
 
   const detail = data.detail;
+  // FastAPI validation details are arrays, which also satisfy isRecord.
+  // Extract the field and message without serializing submitted values.
+  if (Array.isArray(detail)) {
+    return extractValidationDetail(detail) ?? pickString(data.message, data.error);
+  }
   if (isRecord(detail)) {
     return (
       pickString(detail.message, detail.error)
@@ -199,7 +204,6 @@ export function extractErrorPayloadText(data: unknown): string | null {
       data.description,
       data.msg,
     )
-    ?? extractValidationDetail(detail)
     ?? stringifyValue(data)
   );
 }
@@ -522,4 +526,16 @@ export function toApiErrorMessage(error: unknown, fallback = '请求未成功完
 
 export function isAxiosApiError(error: unknown): boolean {
   return axios.isAxiosError(error);
+}
+
+/** Explain calendar failures from older runs without rewriting the stored audit record. */
+export function formatTradingError(message: string): string {
+  const reason = message.trim().replace(/^请求失败：\s*/, '');
+  const calendarMissing = '交易日历未安装，无法核对交易日。请在运行服务的 Python 环境安装 exchange-calendars>=4.13.0 并重启服务后重试。';
+  if (reason === calendarMissing ||
+      /^(?:NameError:\s*)?name ['"]xcals['"] is not defined$/.test(reason) ||
+      /^(?:ModuleNotFoundError:\s*)?No module named ['"]exchange_calendars['"]$/.test(reason)) {
+    return calendarMissing;
+  }
+  return message;
 }

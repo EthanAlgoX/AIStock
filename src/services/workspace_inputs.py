@@ -44,6 +44,13 @@ def history(workspace, *, kind=None, status=None, query=None, stock=None, market
         # Only structured identities; never infer a ticker from generated prose.
         expressions = [func.upper(func.json_extract(Run.task_snapshot_json, path)).in_(aliases)
                        for path in ('$.subject.stock', '$.subject.stockCode', '$.subject.symbol')]
+        # Portfolio runs keep a list of tickers, including when execution fails
+        # before creating any artifacts. Match an entire item, not a substring.
+        for path in ('$.subject.symbols', '$.subject.resolvedUniverse.symbols'):
+            symbols = func.json_each(Run.task_snapshot_json, path).table_valued('value')
+            expressions.append(select(1).select_from(symbols).where(
+                func.upper(symbols.c.value).in_(aliases)
+            ).correlate(Run).exists())
         expressions.append(select(Artifact.id).where(
             Artifact.run_id == Run.id, Artifact.artifact_type == 'CandidateResearch',
             func.upper(func.json_extract(Artifact.content_json, '$.symbol')).in_(aliases)).exists())

@@ -7,11 +7,11 @@ import { SourceRuntimeWorkspace } from "../components/agent/SourceRuntimeWorkspa
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { useUiLiteral } from '../hooks/useUiLiteral';
 import { UiLiteral } from '../components/i18n/UiLiteral';
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { strategyDraftsApi } from "../api/strategyDrafts";
 import { isAxiosError } from "axios";
-import { extractErrorPayloadText, toApiErrorMessage } from "../api/error";
+import { extractErrorPayloadText, formatTradingError, toApiErrorMessage } from "../api/error";
 import { useStockIndex } from "../hooks/useStockIndex";
 import { resolveStrategyPool } from "../utils/strategyStockPool";
 import { TradingAgentConfig } from "../components/agent/TradingAgentConfig";
@@ -43,8 +43,27 @@ const failure = (e: unknown) => {
   if (isAxiosError(e) && Array.isArray(e.response?.data?.detail)) {
     return `请检查填写内容：${extractErrorPayloadText(e.response.data.detail)}`;
   }
-  return toApiErrorMessage(e);
+  return formatTradingError(toApiErrorMessage(e));
 };
+const marketZones: Record<RuleConfig["market"], string> = {
+  CN: "Asia/Shanghai", HK: "Asia/Hong_Kong", US: "America/New_York", TW: "Asia/Taipei",
+  JP: "Asia/Tokyo", KR: "Asia/Seoul", CRYPTO: "UTC",
+};
+function backtestDateError(start: string, end: string, market: RuleConfig["market"]) {
+  if (!start || !end || end <= start) return "回测结束日期必须晚于开始日期。";
+  const today = new Date().toLocaleDateString("sv-SE", { timeZone: marketZones[market] });
+  if (end > today) return "回测结束日期不能晚于所选市场的今天。";
+  if (Date.parse(end) - Date.parse(start) > 730 * 86400000) return "回测区间不能超过 730 天。";
+  return "";
+}
+function FormError({ message }: {message: string}) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  const uiLiteral = useUiLiteral();
+  useEffect(() => {
+    ref.current?.scrollIntoView?.({block: "nearest"});
+  }, [message]);
+  return <p role="alert" className="scroll-m-28 rounded-lg border border-danger p-3 break-words text-sm text-danger" ref={ref}>{uiLiteral(message)}</p>;
+}
 const seed: RuleConfig = {
   name: "",
   template: "agent",
@@ -106,6 +125,11 @@ export default function TradingWorkspacePage() {
   const [draft, setDraft] = useState<RuleConfig>(seed);
   const [symbols, setSymbols] = useState("");
   const [error, setError] = useState("");
+  const [formError, setFormError] = useState("");
+  const handlePreview = useCallback((preview: UniversePreview | null) => {
+    setUniversePreview(preview);
+    setFormError("");
+  }, []);
   const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(true);
   const [runtimeUnavailable, setRuntimeUnavailable] = useState(false);
@@ -125,6 +149,7 @@ export default function TradingWorkspacePage() {
     }
     setCreating(false);
     setEditing(null);
+    setFormError("");
     setLaunch(null);
   }, [location.key]);
 
@@ -137,6 +162,11 @@ export default function TradingWorkspacePage() {
     ...new Set(pool.flatMap((p) => (p.stock ? [p.stock.market] : []))),
   ];
   const poolMarket = poolMarkets.length === 1 ? poolMarkets[0] : null;
+  const poolError = poolMarkets.length > 1
+    ? uiLiteral("包含多个市场，请分别创建策略账户。")
+    : pool.some((p) => p.invalidCode)
+      ? uiLiteral("股票代码格式不正确")
+      : "";
   const poolLot =
     poolMarket && poolMarket !== draft.market
       ? poolMarket === "CRYPTO" ? 0.00000001 : poolMarket === "TW" ? 1000 : ["US", "KR"].includes(poolMarket) ? 1 : 100
@@ -252,11 +282,15 @@ export default function TradingWorkspacePage() {
     (p.status === 'running' || (p.busy && p.status !== 'paused')));
   const openConfig = (config: RuleConfig, name: string) => {
     setDraft({ ...seed, ...config, name });
-    setSymbols((config.universe?.scope.mode === 'custom' ? config.universe.scope.symbols : config.symbols).join(', '));
+    const scope = config.universe?.scope;
+    // Holding restrictions belong to the checkboxes. The last preview's
+    // candidates are a snapshot, not an additional filter for future runs.
+    setSymbols(scope?.mode === 'holdings' ? '' : (scope?.symbols ?? config.symbols).join(', '));
     setSourceQuery('');
     setUniversePreview(null);
     setFormRevision(x => x + 1);
     setError('');
+    setFormError('');
     setLaunch(null);
     setCreating(true);
   };
@@ -264,14 +298,14 @@ export default function TradingWorkspacePage() {
     setDraft((d) => ({ ...d, [key]: value }));
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
+    setFormError("");
     if (!universePreview) {
-      setError("请先预览并确认股票范围。");
+      setFormError("请先预览并确认股票范围。");
       return;
     }
     const codes = universePreview.candidates.map((c) => c.code);
     if (codes.length < 1 || codes.length > 12) {
-      setError(`股票池需要 1–12 个股票代码，当前填写了 ${codes.length} 个。`);
+      setFormError(`股票池需要 1–12 个股票代码，当前填写了 ${codes.length} 个。`);
       return;
     }
     setSending(true);
@@ -295,7 +329,7 @@ export default function TradingWorkspacePage() {
       setLaunch(null);
       setRefresh((x) => x + 1);
     } catch (e) {
-      setError(failure(e));
+      setFormError(failure(e));
     } finally {
       setSending(false);
     }
@@ -338,12 +372,21 @@ export default function TradingWorkspacePage() {
     finally { setSending(false); }
   };
   const inputClass =
-    "mt-2 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm";
+    "mt-2 w-full scroll-m-28 rounded-lg border border-border bg-background px-3 py-2 text-sm";
+  const validated = new Set(items.map(p => p.definitionId));
+  const unrun = definitions.filter(d => !validated.has(d.id));
+  const onlyUnrun = params.get("view") === "manage" && params.get("filter") === "unrun";
+  const overview = !id && !definitionId && !sourceView && params.get("view") !== "manage";
   return (
     <AppPage>
       <PageHeader title={uiLiteral("交易推演")}
         description={uiLiteral("配置策略与股票范围，预览后保存，再选择单次模拟、持续模拟或历史回放。")}
         actions={<>
+          {overview && !creating && !loadError && unrun.length > 0 && (
+            <Link className="btn-secondary" to="/trading?view=manage&filter=unrun" onClick={() => setMarketFilter("ALL")}>
+              {uiLiteral("查看未运行的策略")} · {unrun.length}
+            </Link>
+          )}
           <button
             className="btn-primary"
             onClick={() => {
@@ -353,6 +396,7 @@ export default function TradingWorkspacePage() {
               setUniversePreview(null);
               setSourceQuery('');
               setError('');
+              setFormError('');
               setLaunch(null);
               setEditing(null);
               setCreating(true);
@@ -363,14 +407,8 @@ export default function TradingWorkspacePage() {
             <UiLiteral text={"配置策略"} /></button>
         </>}
       />
-      {(error || loadError) && (
-        <p
-          role="alert"
-          className="mb-5 rounded-lg border border-danger p-3 text-danger"
-        >
-          {error || loadError}
-        </p>
-      )}
+      {error && <FormError message={error} />}
+      {loadError && !error && <p role="alert" className="mb-5 rounded-lg border border-danger p-3 text-danger">{loadError}</p>}
       {sourceView && !creating ? <>
         <Link className="btn-secondary mb-5 inline-flex" to="/trading"><UiLiteral text="← 返回模拟收益总览" /></Link>
         <SourceRuntimeWorkspace
@@ -389,7 +427,7 @@ export default function TradingWorkspacePage() {
             >
               <UiLiteral text={"取消"} /></button>
           </div>
-          <form onSubmit={submit} className="max-w-4xl space-y-6">
+          <form onSubmit={submit} onChange={() => setFormError("")} className="max-w-4xl space-y-6">
             {editing && <p role="status" className="rounded-lg border border-border p-3 text-sm text-secondary-text"><UiLiteral text="正在修改已有策略。所有初始设置均可调整，请重新预览股票范围。保存后旧记录只供查看，新配置需手动启动，并按初始资金重新模拟。" /></p>}
             {sourceSession && <p role="status" className="rounded-lg border border-border p-3 text-sm text-secondary-text"><UiLiteral text={"已从投研助理载入 Skill、名称和范围描述。请核对市场、行业、资金及风险参数；表单默认值尚未由对话确认。预览范围并保存后，可选择运行一次或持续模拟。"} /></p>}
             <div className="grid gap-4 sm:grid-cols-2">
@@ -405,22 +443,22 @@ export default function TradingWorkspacePage() {
               <h3 className="sm:col-span-2 text-lg font-semibold mt-3"><UiLiteral text={"1. 选股配置"} /></h3>
               <div className="sm:col-span-2">
                 <label className="block">
-                  <UiLiteral text={draft.market === "CRYPTO" ? "标的池（交易对，最多 12 个）" : "股票池（可选，名称或代码，最多 12 只）"} /><input
+                  <UiLiteral text={draft.market === "CRYPTO" ? "标的池（交易对，最多 12 个）" : "股票池（名称或代码，最多 12 只）"} /><input
                     className={inputClass}
                     value={symbols}
+                    aria-invalid={!!poolError}
+                    aria-describedby="strategy-pool-hint"
                     onChange={(e) => setSymbols(e.target.value)}
                     placeholder={draft.market === "CRYPTO" ? "BTCUSDT, ETHUSDT, SOLUSDT" : uiLiteral("例如 贵州茅台、平安银行，或 英伟达、苹果")}
                   />
                 </label>
-                <p className="mt-2 text-sm text-secondary-text"><UiLiteral text={draft.market === "CRYPTO" ? "填写 USDT 现货交易对，例如 BTCUSDT、ETHUSDT；预览后保存名单。" : "可留空，直接按下方股票范围寻找候选；填写后会进一步限定范围，不会自动补入范围外的股票。"} /></p>
-                <p className="mt-2 text-sm text-secondary-text">
-                  {stockIndex.loading
+                <p className="mt-2 text-sm text-secondary-text"><UiLiteral text={draft.market === "CRYPTO" ? "填写 USDT 现货交易对，例如 BTCUSDT、ETHUSDT；预览后保存名单。" : "选择“指定股票”时至少填写一只。使用持仓或条件筛选时，填写股票池会进一步限制范围。"} /></p>
+                <p id="strategy-pool-hint" role={poolError ? "alert" : undefined} className={poolError ? "mt-2 text-sm text-danger" : "mt-2 text-sm text-secondary-text"}>
+                  {poolError || (stockIndex.loading
                     ? uiLiteral("正在加载与个股研究共用的股票目录…")
-                    : poolMarkets.length > 1
-                      ? uiLiteral("包含多个市场，请分别创建策略账户。")
-                      : poolMarket
-                        ? `${uiLiteral("自动识别市场：")}${marketLabels[poolMarket]}`
-                        : uiLiteral("输入名称、代码或拼音，自动识别股票和市场。多只股票用逗号或顿号分隔。")}
+                    : poolMarket
+                      ? `${uiLiteral("自动识别市场：")}${marketLabels[poolMarket]}`
+                      : uiLiteral("输入名称、代码或拼音，自动识别股票和市场。多只股票用逗号或顿号分隔。"))}
                 </p>
                 {stockIndex.fallback && (
                   <p className="mt-2 text-xs text-warning">
@@ -491,8 +529,9 @@ export default function TradingWorkspacePage() {
                     : pool.flatMap((p) => (p.stock ? [p.stock.code] : []))
                 }
                 inferredMarket={poolMarket}
+                poolError={poolError}
                 onConfig={(patch) => { if (patch.market && patch.market !== draft.market) setSymbols(patch.market === "CRYPTO" ? "BTCUSDT, ETHUSDT, SOLUSDT" : ""); setDraft((d) => ({ ...d, ...patch })); }}
-                onPreview={setUniversePreview}
+                onPreview={handlePreview}
               /></div>
               <h3 className="sm:col-span-2 text-lg font-semibold mt-3"><UiLiteral text={"3. 运行与风控配置"} /></h3>
               <label>
@@ -562,14 +601,15 @@ export default function TradingWorkspacePage() {
             </details>
             <p className="text-sm leading-6 text-secondary-text">
               <UiLiteral text={draft.market === "CRYPTO" ? "加密货币按 UTC 已收盘日线运行，包含周末；保存后使用原有回测、模拟和暂停修改流程。基准为 BTC/USDT 价格收益，资金以 USDT 计价，费用和小数数量可配置。" : "按已收盘日线产生观点，下一交易日开盘价加减滑点模拟成交。暂停或停止后可修改全部配置；保存修改后重新开始模拟，旧记录保留。保存后再选择回测或模拟。基准使用同市场指数 ETF 的价格表现，不含分红。请核对税费和每手股数。"} /></p>
-            <button disabled={sending} className="btn-primary">
+            {formError && <FormError message={formError} />}
+            <button disabled={sending || !!poolError} className="btn-primary">
               {sending ? uiLiteral("保存中…") : uiLiteral(editing ? "保存修改" : "保存策略")}
             </button>
           </form>
         </section>
       ) : (
         <>
-        {!id && !definitionId && params.get("view")!=="manage" ? <SimulationOverview onOpen={select} onAdopt={strategy=>setParams({strategy:String(strategy)})} onResearch={next => {
+        {overview ? <SimulationOverview onOpen={select} onAdopt={strategy=>setParams({strategy:String(strategy)})} onResearch={next => {
           const paper = items.find(p => p.id === next);
           const backtest = items.filter(p => paper?.definitionId && p.definitionId === paper.definitionId && p.mode === 'backtest' && p.status === 'completed').sort((a,b) => Math.abs(b.id) - Math.abs(a.id))[0];
           if (paper?.config.externalRuntime || backtest) select(backtest?.id ?? next, true);
@@ -579,14 +619,15 @@ export default function TradingWorkspacePage() {
         {Boolean(id || definitionId || params.get('view')==='manage') && <div className="border-t border-border pt-4">
         <div className={id ? "min-w-0" : "grid gap-7 lg:grid-cols-[250px_minmax(0,1fr)]"}>
           <aside className={id ? "hidden" : undefined}>
-            <h2 className="mb-3 font-semibold"><UiLiteral text={"我的策略"} /></h2>
+            <h2 className="mb-3 font-semibold"><UiLiteral text={onlyUnrun ? "未运行的策略" : "我的策略"} /></h2>
+            {onlyUnrun && <Link className="mb-3 inline-block text-primary underline" to="/trading?view=manage">{uiLiteral("查看全部策略")}</Link>}
             <label className="mb-4 block text-sm">{uiLiteral("市场")}
               <select className="mt-2 w-full rounded-lg border border-border bg-background p-2" value={marketFilter} onChange={e => setMarketFilter(e.target.value)}>
                 <option value="ALL">{uiLiteral("全部市场")}</option>
                 {Object.entries(marketLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
               </select>
             </label>
-            {definitions.filter(d => marketFilter === "ALL" || d.config.market === marketFilter).map((d) => (
+            {(onlyUnrun ? unrun : definitions).filter(d => marketFilter === "ALL" || d.config.market === marketFilter).map((d) => (
               <button
                 key={d.id}
                 className={`mb-2 w-full rounded-lg border p-3 text-left ${definitionId === d.id ? "border-primary bg-primary/5" : "border-border"}`}
@@ -601,12 +642,12 @@ export default function TradingWorkspacePage() {
                   {items.filter((p) => p.definitionId === d.id).length} <UiLiteral text={" 次验证"} /></span>
               </button>
             ))}
-            {items.some((p) => !p.definitionId) && (
+            {!onlyUnrun && items.some((p) => !p.definitionId) && (
               <h3 className="mt-6 mb-3 text-sm text-secondary-text">
                 <UiLiteral text={"已有独立验证记录"} /></h3>
             )}
             {loading && <p role="status"><UiLiteral text={"加载中…"} /></p>}
-            {items
+            {!onlyUnrun && items
               .filter((p) => !p.definitionId && (marketFilter === "ALL" || p.market === marketFilter))
               .map((p) => (
                 <button
@@ -696,6 +737,7 @@ export default function TradingWorkspacePage() {
                           return;
                         }
                         setLaunch(action);
+                        setFormError("");
                         setValidationCash(definition.config.initialCash);
                         if (definition.config.externalRuntime) {
                           setValidationStart(definition.config.sourceStartDate || "");
@@ -746,10 +788,19 @@ export default function TradingWorkspacePage() {
                   <form
                     className="mt-5 space-y-4 border-y border-border py-5"
                     aria-label={uiLiteral("验证参数")}
+                    onChange={() => setFormError("")}
                     onSubmit={async (e) => {
                       e.preventDefault();
+                      if (launch === "backtest" && !definition.config.externalRuntime) {
+                        const issue = backtestDateError(validationStart, validationEnd, definition.config.market);
+                        if (issue) {
+                          setFormError(issue);
+                          return;
+                        }
+                      }
                       setSending(true);
                       setError("");
+                      setFormError("");
                       let created: Portfolio | null = null;
                       try {
                         created = await portfoliosApi.createValidation(
@@ -782,9 +833,8 @@ export default function TradingWorkspacePage() {
                           );
                         }
                       } catch (e) {
-                        setError(
-                          `${created ? "验证记录已保存，可在记录中重试运行。" : ""}${failure(e)}`,
-                        );
+                        if (created) setError(uiLiteral("验证记录已保存，可在记录中重试运行。") + uiLiteral(failure(e)));
+                        else setFormError(failure(e));
                       } finally {
                         setSending(false);
                         setRefresh((x) => x + 1);
@@ -847,6 +897,7 @@ export default function TradingWorkspacePage() {
                         </>
                       )}
                     </div>
+                    {formError && <FormError message={formError} />}
                     <div className="flex gap-2">
                       <button className="btn-primary" disabled={sending}>
                         {sending ? uiLiteral("启动中…") : uiLiteral("确认并开始验证")}
@@ -953,11 +1004,10 @@ export default function TradingWorkspacePage() {
                   </p>
                 )}
                 {detail.error && (
-                  <p
-                    role="alert"
-                    className="mb-4 border border-danger p-3 text-danger"
-                  >
-                    {detail.error} <UiLiteral text={" 已完成的日期仍保留，可修复后重试。"} /></p>
+                  <div className="mb-4">
+                    <FormError message={formatTradingError(detail.error)} />
+                    {days.length > 0 && <p className="mt-2 text-sm"><UiLiteral text="已完成的日期仍保留，可修复后重试。" /></p>}
+                  </div>
                 )}
                 {detail.status === "stopped" && <p role="status" className="mb-4 text-sm text-secondary-text"><UiLiteral text={detail.config.externalRuntime ? "来源模拟账户已停止，历史账本保留供审计。" : "已停止运行，不再自动调用模型或更新估值，待执行计划已取消；历史记录和模拟持仓保留。"} /></p>}
                 {detail.status === "paused" && (

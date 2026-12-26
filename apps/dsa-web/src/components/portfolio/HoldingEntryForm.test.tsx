@@ -45,6 +45,35 @@ describe('holding stock code contract', () => {
     mocks.index.mockReturnValue([]); await enter('cn', '000001.SZ');
     await waitFor(() => expect(mocks.createTrade).toHaveBeenCalledWith(expect.objectContaining({ symbol: '000001' })));
   });
+  it('blocks future holdings before creating an account or posting a trade and allows a corrected date', async () => {
+    mocks.getAccounts.mockResolvedValue({ accounts: [] });
+    mocks.createAccount.mockResolvedValue({ id: 3, name: 'Test', baseCurrency: 'CNY' });
+    render(<UiLanguageProvider><HoldingEntryForm asOf="2026-12-26" onSaved={vi.fn()} /></UiLanguageProvider>);
+    const save = screen.getByRole('button', { name: 'Save record' });
+    await waitFor(() => expect(save).toBeEnabled());
+    const name = screen.getByLabelText('Account name');
+    expect(name).toHaveAttribute('maxlength', '64');
+    fireEvent.change(name, { target: { value: '   ' } });
+    expect(save).toBeDisabled();
+    fireEvent.change(name, { target: { value: 'Test' } });
+    fireEvent.change(screen.getByLabelText(/^Stock code or name/), { target: { value: '600519' } });
+    fireEvent.change(screen.getByLabelText('Shares'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText(/Price \/ opening cost per share/), { target: { value: '100' } });
+    const date = screen.getByLabelText('Record date');
+    expect(date).toHaveAttribute('max', '2026-12-26');
+    fireEvent.change(date, { target: { value: '2026-12-28' } });
+    expect(screen.getByRole('alert')).toHaveTextContent('future date');
+    expect(save).toBeDisabled();
+    fireEvent.submit(save.closest('form')!);
+    expect(mocks.createAccount).not.toHaveBeenCalled();
+    expect(mocks.createTrade).not.toHaveBeenCalled();
+    expect(mocks.setBackend).not.toHaveBeenCalled();
+    fireEvent.change(date, { target: { value: '2026-12-26' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.setBackend).toHaveBeenCalledWith(3, '600519', 'llm'));
+    expect(mocks.createTrade).toHaveBeenCalledWith(expect.objectContaining({ accountId: 3, tradeDate: '2026-12-26' }));
+  });
   it.each([['cn', '00700.HK'], ['hk', '600519.SH'], ['us', 'HK00700'], ['cn', 'unknown stock']])('keeps market validation for %s / %s', async (market, symbol) => {
     await enter(market, symbol);
     expect(await screen.findByRole('alert')).toHaveTextContent('Enter a stock code matching the market');

@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import HoldingPlanEditor from './HoldingPlanEditor';
 import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
 
-const api = vi.hoisted(() => ({ plan: vi.fn(), configure: vi.fn() }));
-const workspace = vi.hoisted(() => ({ getCapabilities: vi.fn() }));
+const api = vi.hoisted(() => ({ plan: vi.fn(), configure: vi.fn(), watchPlan: vi.fn(), configureWatch: vi.fn() }));
+const workspace = vi.hoisted(() => ({ getCapabilities: vi.fn(), updateSchedule: vi.fn() }));
 const strategies = vi.hoisted(() => ({ listStrategies: vi.fn(), getVersion: vi.fn() }));
 
 vi.mock('../../api/portfolioResearch', () => ({ portfolioResearchApi: api }));
@@ -27,6 +27,7 @@ describe('HoldingPlanEditor', () => {
     vi.resetAllMocks();
     localStorage.setItem('dsa.uiLanguage', 'en');
     api.plan.mockResolvedValue(disabledPlan);
+    workspace.updateSchedule.mockResolvedValue(disabledPlan.schedule);
     api.configure.mockResolvedValue({ ...disabledPlan, schedule: { ...disabledPlan.schedule, enabled: true } });
     workspace.getCapabilities.mockResolvedValue({ skills: [], experts: [] });
     strategies.listStrategies.mockResolvedValue([]);
@@ -46,7 +47,41 @@ describe('HoldingPlanEditor', () => {
     })));
     expect(onSaved).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole('button', { name: 'Pause tracking' }));
-    await waitFor(() => expect(api.configure).toHaveBeenLastCalledWith(7, '600519', expect.objectContaining({ dailyEnabled: false })));
+    await waitFor(() => expect(workspace.updateSchedule).toHaveBeenCalledWith('schedule-1', { enabled: false }));
+    expect(api.configure).toHaveBeenCalledOnce();
+    expect(onSaved).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Pause tracking' })).toBeNull();
+  });
+
+  it.each(['holding', 'watch'])('pauses the saved %s independently of invalid or unsaved edits', async kind => {
+    const enabled = { ...disabledPlan, schedule: { ...disabledPlan.schedule, enabled: true } };
+    api.plan.mockResolvedValue(enabled);
+    api.watchPlan.mockResolvedValue(enabled);
+    const onSaved = vi.fn();
+    const position = { symbol: '600519', market: 'CN' };
+    const props = kind === 'watch' ? { watch: position as never } : { item: { position, accountId: 7 } as never };
+    render(<UiLanguageProvider><HoldingPlanEditor {...props} onSaved={onSaved} /></UiLanguageProvider>);
+    const pause = await screen.findByRole('button', { name: 'Pause tracking' });
+    const editInterval = (value: string) => fireEvent.change(screen.getByLabelText('Run every (days)'), { target: { value } });
+    editInterval('0');
+    expect(screen.getByRole('alert')).toHaveTextContent('between 1 and 365');
+    expect(screen.getByRole('button', { name: 'Save & enable tracking' })).toBeDisabled();
+    expect(pause).toBeEnabled();
+    workspace.updateSchedule.mockRejectedValueOnce(new Error('Schedule unavailable'));
+    fireEvent.click(pause);
+    expect(await screen.findByText('Schedule unavailable')).toBeInTheDocument();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(pause).toBeEnabled();
+    editInterval('7');
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(pause);
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+    expect(workspace.updateSchedule.mock.calls).toEqual([
+      ['schedule-1', { enabled: false }],
+      ['schedule-1', { enabled: false }],
+    ]);
+    expect(api.configure).not.toHaveBeenCalled();
+    expect(api.configureWatch).not.toHaveBeenCalled();
   });
 });
 

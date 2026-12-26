@@ -295,6 +295,31 @@ def test_saved_fixed_definition_has_no_account_and_cannot_start_new_validations(
     assert service.list() == []
 
 
+def test_missing_calendar_does_not_persist_a_backtest_or_block_crypto(workspace):
+    service = SimulationPortfolioService(workspace.db)
+    with patch("src.core.trading_calendar._XCALS_AVAILABLE", False):
+        service._check_backtest_calendar("CRYPTO")
+        with pytest.raises(ValueError, match="exchange-calendars"):
+            service.create(config(engine="agent", decisionBackend="rules",
+                                  skillSnapshot={"id": "high_volume_volatility_grid"}))
+        assert service.list() == []
+        with workspace.db.get_session() as session:
+            assert session.scalar(select(func.count()).select_from(SimulationAccountRecord)) == 0
+
+
+def test_retry_without_calendar_leaves_existing_backtest_unchanged(workspace):
+    service = SimulationPortfolioService(workspace.db)
+    with patch.object(service, "_check_backtest_calendar"):
+        saved = service.create(config(engine="agent", decisionBackend="rules",
+                                      skillSnapshot={"id": "high_volume_volatility_grid"}))
+    before = service.list()
+    with patch("src.core.trading_calendar._XCALS_AVAILABLE", False), patch.object(service, "enqueue") as enqueue:
+        with pytest.raises(ValueError, match="exchange-calendars"):
+            service.control(saved["id"], "run")
+        enqueue.assert_not_called()
+    assert service.list() == before
+
+
 def test_invalid_validation_does_not_create_account(workspace):
     service = SimulationPortfolioService(workspace.db)
     saved = service.save_definition(config())

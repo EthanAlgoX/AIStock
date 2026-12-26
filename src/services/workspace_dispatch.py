@@ -9,13 +9,24 @@ import uuid
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
-from src.storage import WorkspaceScheduleDispatchRecord as Dispatch, WorkspaceScheduleRecord as Schedule
+from src.storage import (
+    WorkspaceScheduleDispatchRecord as Dispatch,
+    WorkspaceScheduleRecord as Schedule,
+    WorkspaceTaskRecord as Task,
+)
 
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 RETRY_DELAY = timedelta(minutes=1)
 LEASE = timedelta(minutes=10)
+
+
+def has_current_task():
+    """A schedule must belong to a live task, even on databases predating archival checks."""
+    return select(Task.id).where(
+        Task.id == Schedule.task_id, Task.archived_at.is_(None),
+    ).exists()
 
 
 @dataclass(frozen=True)
@@ -58,9 +69,19 @@ def _release(session, schedule_id, token, **values):
 
 
 def _finish(session, claim, status, *, run_id=None, code=None, message=None, retry_at=None):
-    changed = session.execute(update(Dispatch).where(
+    statement = update(Dispatch).where(
         Dispatch.token == claim.token, Dispatch.status == "claimed", Dispatch.run_id.is_(None),
-    ).values(status=status, run_id=run_id, error_code=code, message=message, retry_at=retry_at)
+    )
+    if run_id:
+        # Preflight may outlive a pause, an archive or a deletion. Make the
+        # last eligibility check part of the same write that commits the Run.
+        # A lease expiring by itself must not revoke a live occurrence.
+        statement = statement.where(select(Schedule.id).join(Task, Task.id == Schedule.task_id).where(
+            Schedule.id == claim.schedule_id, Schedule.task_id == claim.task_id,
+            Schedule.enabled.is_(True), Task.enabled.is_(True), Task.archived_at.is_(None),
+        ).exists())
+    changed = session.execute(statement.values(
+        status=status, run_id=run_id, error_code=code, message=message, retry_at=retry_at)
         .execution_options(synchronize_session=False)).rowcount
     if changed:
         values = dict(last_run_at=claim.attempted_at, last_run_id=run_id) if run_id else {}
@@ -72,7 +93,8 @@ def attach_run(session, claim, run_id, *, reused=False):
     """Commit the association with the Run before its worker is submitted."""
     if not _finish(session, claim, "skipped" if reused else "launched", run_id=run_id,
                    message="已有本期研究，已复用原运行。" if reused else None):
-        raise RuntimeError("Schedule dispatch no longer active")
+        from src.services.workspace_service import WorkspaceError
+        raise WorkspaceError("task_disabled", "计划或任务已失效，已跳过本次运行。", 409)
 
 
 def claim_retries(session, now):
@@ -89,7 +111,9 @@ def claim_retries(session, now):
             .execution_options(synchronize_session=False)).rowcount
         if not changed:
             continue
-        schedule = session.get(Schedule, row.schedule_id, populate_existing=True)
+        schedule = session.scalar(select(Schedule).where(
+            Schedule.id == row.schedule_id, has_current_task(),
+        ).execution_options(populate_existing=True))
         if (not schedule or not schedule.enabled or schedule.claim_token or schedule.next_run_at <= now):
             session.execute(update(Dispatch).where(Dispatch.token == token).values(
                 status="skipped", message="计划已停用、移除或已到下一期，跳过本次重试。",
@@ -139,6 +163,11 @@ def interrupt(session):
 
     An expired lease alone does not invalidate a slow but still live preflight.
     """
+    # Older clients could switch archived watch plans back on. Retain the
+    # schedule and its dispatch history, but reconcile that stale flag once.
+    session.execute(update(Schedule).where(
+        Schedule.enabled.is_(True), ~has_current_task(),
+    ).values(enabled=False).execution_options(synchronize_session=False))
     pending = select(Dispatch).where(Dispatch.status == "claimed")
     for row in session.scalars(pending):
         changed = session.execute(update(Dispatch).where(
@@ -166,7 +195,7 @@ def list_schedules(workspace):
     ).correlate(Schedule).scalar_subquery()
     query = select(Schedule, Dispatch).outerjoin(Dispatch, and_(
         Dispatch.schedule_id == Schedule.id, Dispatch.due_at == latest,
-    )).order_by(Schedule.updated_at.desc())
+    )).where(has_current_task()).order_by(Schedule.updated_at.desc(), Schedule.id)
     items = []
     with workspace.db.get_session() as session:
         for schedule, dispatch in session.execute(query):

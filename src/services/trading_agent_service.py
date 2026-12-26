@@ -285,6 +285,13 @@ class TradingAgentService:
         if market == 'CRYPTO':
             snapshot = self.resolve(market, scope)
             return self.store(market, scope, dict(snapshot, scope=scope, market=market, usage=None), kind='preview')
+        # Reject invalid user restrictions before filtering holdings or consulting any data source.
+        from src.services.simulation_portfolio_engine import normalize_portfolio_symbols
+        symbols = scope.get('symbols', [])
+        if scope['mode'] == 'fixed' and not any(s.strip() for s in symbols):
+            raise ValueError('指定股票时，请在股票池中至少填写一只股票。')
+        if symbols:
+            normalize_portfolio_symbols(market, symbols)
         if scope['mode'] == 'holdings' and not scope.get('accountId'):
             raise ValueError('请选择持仓账户。')
         selected_industries = list(dict.fromkeys(
@@ -358,6 +365,9 @@ class TradingAgentService:
         else:
             usage = None
             snapshot = self.resolve(market, scope)
+        if scope['mode'] != 'fixed':
+            # A dynamic pool can also include codes supplied by the account or data provider.
+            normalize_portfolio_symbols(market, [item['code'] for item in snapshot['candidates']])
         snapshot['scope'] = scope
         snapshot['market'] = market
         snapshot['usage'] = usage

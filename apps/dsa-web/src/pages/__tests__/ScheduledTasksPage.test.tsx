@@ -113,6 +113,7 @@ describe("ScheduledTasksPage", () => {
     expect(screen.getByRole("radio", { name: /选股/ })).toBeChecked();
     expect(screen.getByRole("textbox", { name: "选股目标" })).toHaveValue("高股息低估值");
     expect(screen.getByText("Skill 1 · 工具 0 · MCP 0 · 数据源 1 · 专家 0")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "新建运行计划" })).toHaveFocus());
   });
 
   it("validates the task-specific target before registration", async () => {
@@ -122,6 +123,35 @@ describe("ScheduledTasksPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "注册定时计划" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请从股票目录选择需要定时分析的股票");
     expect(api.createTask).not.toHaveBeenCalled();
+  });
+
+  it("anchors errors to their own controls, clears stale messages, and saves a corrected day interval", async () => {
+    renderPage();
+    await screen.findByText("还没有运行计划");
+    const submit = screen.getByRole("button", { name: "注册定时计划" });
+    const name = screen.getByRole("textbox", { name: "计划名称" });
+    const days = screen.getByRole("spinbutton", { name: "每隔几天运行" });
+    fireEvent.click(submit);
+    await waitFor(() => expect(name).toHaveFocus());
+    expect(name).toHaveAccessibleDescription("请先填写计划名称。");
+    expect(name.parentElement).toContainElement(screen.getByRole("alert"));
+    fireEvent.change(name, { target: { value: "测".repeat(161) } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(submit);
+    expect(name).toHaveAccessibleDescription(/160/);
+    fireEvent.change(name, { target: { value: "三天一次" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "股票" }), { target: { value: "600519" } });
+    fireEvent.click(screen.getByRole("option", { name: /贵州茅台/ }));
+    fireEvent.change(days, { target: { value: "0" } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(days).toHaveFocus());
+    expect(days).toHaveAccessibleDescription(/1 至 365 天/);
+    expect(days.parentElement).toContainElement(screen.getByRole("alert"));
+    expect(api.createTask).not.toHaveBeenCalled();
+    fireEvent.change(days, { target: { value: "3" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({ intervalDays: 3 })));
   });
 
   it("restores and deletes backend schedules", async () => {
@@ -161,6 +191,7 @@ describe("ScheduledTasksPage", () => {
     expect(screen.getByText(/Asia\/Tokyo/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "新建计划" }));
     expect(screen.getByRole("textbox", { name: "计划名称" })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "新建运行计划" })).toHaveFocus());
   });
 
   it.each([
@@ -292,6 +323,7 @@ describe("ScheduledTasksPage", () => {
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveTextContent(task.name);
     expect(dialog).toHaveTextContent('已领取或已启动的运行仍可能继续');
+    expect(dialog).toHaveTextContent('独立订阅和历史记录会保留');
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(api.deleteSchedule).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -305,6 +337,7 @@ describe("ScheduledTasksPage", () => {
     expect(confirm).toBeDisabled();
     await act(async () => reject(new Error('offline')));
     expect(screen.getByRole('alert')).toHaveTextContent('定时计划删除失败');
+    expect(screen.getByRole("dialog")).toContainElement(screen.getByRole("alert"));
     expect(confirm).toBeEnabled();
     expect(screen.getByRole('dialog')).toBeVisible();
     fireEvent.click(confirm);

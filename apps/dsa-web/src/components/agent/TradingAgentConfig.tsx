@@ -9,7 +9,7 @@ import {
   type UniverseScope,
 } from "../../api/portfolios";
 import { includesStockCode } from "../../utils/stockCode";
-import { toApiErrorMessage } from "../../api/error";
+import { formatTradingError, toApiErrorMessage } from "../../api/error";
 
 const INDUSTRIES = [
   "金融", "医药生物", "信息技术", "半导体", "通信", "能源", "原材料",
@@ -21,6 +21,7 @@ export function TradingAgentConfig({
   inputText,
   codes,
   inferredMarket,
+  poolError = "",
   onConfig,
   onPreview,
   initialQuery,
@@ -30,6 +31,7 @@ export function TradingAgentConfig({
   inputText: string;
   codes: string[] | null;
   inferredMarket: RuleConfig["market"] | null;
+  poolError?: string;
   onConfig: (patch: Partial<RuleConfig>) => void;
   onPreview: (preview: UniversePreview | null) => void;
 }) {
@@ -45,13 +47,31 @@ export function TradingAgentConfig({
       candidateRanking: "volume_volatility",
     },
   );
-  const [holdings, setHoldings] = useState<
-    { symbol: string; quantity: number }[]
-  >([]);
+  const accountId = scope.mode === "holdings" ? scope.accountId : undefined;
+  const [positions, setPositions] = useState<{
+    accountId: number;
+    items: { symbol: string; quantity: number }[];
+    error?: string;
+  } | null>(null);
+  const current = positions?.accountId === accountId ? positions : null;
+  const holdings = current?.items ?? [];
+  const loadingHoldings = !!accountId && !current;
   const [preview, setPreview] = useState<UniversePreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; source: "preview" | "configuration" } | null>(null);
+  const previewError = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (error?.source === "preview") previewError.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
   const generation = useRef(0);
+  useEffect(() => {
+    if (!accountId) return;
+    let alive = true;
+    portfoliosApi.holdings(accountId)
+      .then(items => { if (alive) setPositions({ accountId, items }); })
+      .catch(e => { if (alive) setPositions({ accountId, items: [], error: toApiErrorMessage(e) }); });
+    return () => { alive = false; };
+  }, [accountId]);
   useEffect(() => {
     let alive = true;
     portfoliosApi
@@ -67,12 +87,12 @@ export function TradingAgentConfig({
     };
   }, []);
   useEffect(() => {
-    generation.current++;
+    const revision = ++generation.current;
     setPreview(null);
     onPreview(null);
     setError(current => current?.source === "preview" ? null : current);
-    return () => { generation.current++; };
-  }, [scope, inputText, config.market, onPreview]);
+    return () => { generation.current = revision + 1; };
+  }, [scope, inputText, inferredMarket, poolError, config.market, onPreview]);
   const input =
     "mt-2 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm";
   return (
@@ -84,13 +104,14 @@ export function TradingAgentConfig({
             <UiLiteral text={"范围来源"} /><select
               className={input}
               value={scope.mode}
-              onChange={(e) =>
+              onChange={(e) => {
+                setPositions(null);
                 setScope({
                   ...scope,
                   mode: e.target.value as UniverseScope["mode"],
                   symbols: [],
-                })
-              }
+                });
+              }}
             >
               <option value="fixed"><UiLiteral text={config.market === "CRYPTO" ? "指定交易对" : "指定股票"} /></option>
               <option value="holdings" disabled={config.market === "CRYPTO"}><UiLiteral text={"我的持仓"} /></option>
@@ -130,19 +151,9 @@ export function TradingAgentConfig({
               <UiLiteral text={"持仓账户"} /><select
                 className={input}
                 value={scope.accountId || ""}
-                onChange={async (e) => {
-                  const accountId = Number(e.target.value);
-                  setScope({ ...scope, accountId, symbols: [] });
-                  setHoldings([]);
-                  if (!accountId) return;
-                  setBusy(true);
-                  try {
-                    setHoldings(await portfoliosApi.holdings(accountId));
-                  } catch (e) {
-                    setError({ message: toApiErrorMessage(e), source: "configuration" });
-                  } finally {
-                    setBusy(false);
-                  }
+                onChange={(e) => {
+                  setPositions(null);
+                  setScope({ ...scope, accountId: Number(e.target.value) || undefined, symbols: [] });
                 }}
               >
                 <option value=""><UiLiteral text={"请选择账户"} /></option>
@@ -155,8 +166,15 @@ export function TradingAgentConfig({
             </label>
             <p className="text-sm text-secondary-text">
               <UiLiteral text={"不勾选表示使用该账户全部同市场持仓；只引用股票范围，不导入持仓数量、成本和现金。"} /></p>
+            {loadingHoldings && <p role="status">{uiLiteral("加载中…")}</p>}
+            {current?.error && <p role="alert" className="text-danger">{current.error}</p>}
             <div className="flex flex-wrap gap-3">
-              {holdings.map((h) => (
+              {current && !current.error && [
+                ...holdings,
+                // Keep saved symbols removable even if the position has since closed.
+                ...scope.symbols.filter(code => !holdings.some(h => h.symbol === code))
+                  .map(symbol => ({ symbol, quantity: 0 })),
+              ].map((h) => (
                 <label key={h.symbol}>
                   <input
                     type="checkbox"
@@ -268,16 +286,29 @@ export function TradingAgentConfig({
           </label>
         </div>
         {config.market !== "CRYPTO" && <p className="text-xs text-secondary-text"><UiLiteral text="自定义筛选的定期更新仅刷新首次预览确认的股票，不会重新选出名单外的股票。要更换候选，请暂停策略、修改配置并重新预览。" /></p>}
+        {error && (
+          <p ref={previewError} role="alert" className="scroll-m-28 break-words text-danger">
+            {uiLiteral(formatTradingError(error.message))}
+          </p>
+        )}
         <button
           type="button"
           className="btn-secondary"
-          disabled={busy}
+          disabled={busy || loadingHoldings || !!current?.error || !!poolError}
           onClick={async () => {
             setError(null);
             setPreview(null);
             onPreview(null);
             if (inputText.trim() && !codes) {
               setError({ message: "请先确认上方股票识别结果。", source: "preview" });
+              return;
+            }
+            if (scope.mode === "fixed" && !codes?.length) {
+              setError({ message: config.market === "CRYPTO" ? "填写 USDT 现货交易对，例如 BTCUSDT、ETHUSDT；预览后保存名单。" : "指定股票时，请在股票池中至少填写一只股票。", source: "preview" });
+              return;
+            }
+            if (scope.mode === "holdings" && !scope.accountId) {
+              setError({ message: "请选择账户", source: "preview" });
               return;
             }
             if (inferredMarket && (inferredMarket === "CRYPTO") !== (config.market === "CRYPTO")) {
@@ -291,6 +322,10 @@ export function TradingAgentConfig({
                 setError({ message: "填写的股票与所选持仓没有交集，请调整股票池或持仓范围。", source: "preview" });
                 return;
               }
+            }
+            if (scope.mode !== "fixed" && inferredMarket && inferredMarket !== config.market) {
+              setError({ message: "股票池与所选市场不一致，请调整股票或市场。", source: "preview" });
+              return;
             }
             const request = { ...scope, symbols: selectedCodes };
             const market =
@@ -319,14 +354,10 @@ export function TradingAgentConfig({
         >
           {busy ? uiLiteral("正在获取候选并按条件筛选…") : uiLiteral(config.market === "CRYPTO" ? "预览交易对" : "预览股票范围")}
         </button>
+        {poolError && <p className="text-sm text-danger">{poolError}</p>}
         <p className="text-xs text-secondary-text">
           <UiLiteral text={config.market === "CRYPTO" ? "修改交易对后需重新预览；保存策略即固定这份名单，预览和规则交易不调用模型。" : "修改市场、行业或条件后需重新预览。自定义范围会调用模型；核对下方名单后，保存策略即确认本次范围。"} /></p>
       </fieldset>
-      {error && (
-        <p role="alert" className="text-danger">
-          {uiLiteral(error.message)}
-        </p>
-      )}
       {preview && (
         <div aria-label={uiLiteral("范围预览")} className="border-y border-border py-4">
           <p role="status" className="mb-2 text-sm font-medium"><UiLiteral text={"已预览 · "} />{preview.candidates.length} <UiLiteral text={" 只股票，保存策略后生效"} /></p>

@@ -13,6 +13,84 @@ from src.storage import (
 from tests.test_workspace_service import workspace  # noqa: F401
 
 
+def test_schedule_subscription_lasts_until_last_trigger_but_preserves_history(workspace):
+    with workspace.db.session_scope() as session:
+        seed(session, "1", research(1))
+    workspace.delete_market_subscription("1")
+    published = workspace.create_schedule({
+        "taskId": "1", "scheduleMode": "daily", "runAt": "15:00", "publishToMarket": True,
+    })
+    assert len(workspace.list_market_subscriptions("CN")) == 1
+    workspace.delete_schedule(published["id"])
+    subscription, = workspace.list_market_subscriptions("CN")
+    assert [s["id"] for s in subscription["schedules"]] == ["1"]
+    workspace.delete_schedule("1")
+    assert workspace.list_market_subscriptions("CN") == []
+    with workspace.db.get_session() as session:
+        assert session.get(Artifact, "1").run_id == "1"
+        assert session.get(Run, "1").task_id == "1"
+    assert workspace.get_task("1")["name"] == "1"
+
+
+@pytest.mark.parametrize("subscribe_first", [True, False])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_explicit_subscriptions_survive_schedule_deletion(workspace, subscribe_first, enabled):
+    with workspace.db.session_scope() as session:
+        seed(session, "1", research(1))
+    workspace.delete_market_subscription("1")
+    workspace.delete_schedule("1")
+    explicit = {"taskId": "1", "market": "CN", "title": "independent", "enabled": enabled}
+    if subscribe_first:
+        workspace.create_market_subscription(explicit)
+    plan = workspace.create_schedule({
+        "taskId": "1", "scheduleMode": "daily", "runAt": "16:30", "publishToMarket": True,
+    })
+    if not subscribe_first:
+        workspace.create_market_subscription(explicit)
+    workspace.delete_schedule(plan["id"])
+    subscription, = workspace.list_market_subscriptions("CN")
+    assert subscription["title"] == "independent"
+    assert subscription["enabled"] is enabled
+    assert not subscription["schedules"]
+    assert subscription["latestArtifact"]["id"] == "1"
+
+
+def test_upgrading_unknown_subscription_origin_never_deletes_it(tmp_path):
+    from sqlalchemy import create_engine, inspect
+    from src.services.workspace_service import WorkspaceService
+    from src.storage import Base, DatabaseManager
+
+    url = f"sqlite:///{tmp_path / 'legacy.sqlite'}"
+    previous = create_engine(url)
+    try:
+        Base.metadata.create_all(previous)
+        with previous.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE workspace_market_subscriptions DROP COLUMN schedule_managed")
+            conn.execute(Task.__table__.insert().values(
+                id="old", name="saved", market="CN", task_kind="screening", objective="review",
+            ))
+            conn.exec_driver_sql(
+                "INSERT INTO workspace_market_subscriptions "
+                "(id, task_id, market, title, enabled, position, created_at, updated_at) "
+                "VALUES ('old', 'old', 'CN', 'saved', 1, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+    finally:
+        previous.dispose()
+    DatabaseManager.reset_instance()
+    try:
+        service = WorkspaceService(DatabaseManager(url))
+        assert "schedule_managed" in {
+            col["name"] for col in inspect(service.db._engine).get_columns("workspace_market_subscriptions")
+        }
+        plan = service.create_schedule({
+            "taskId": "old", "scheduleMode": "daily", "runAt": "16:30", "publishToMarket": True,
+        })
+        service.delete_schedule(plan["id"])
+        assert service.list_market_subscriptions("CN")[0]["id"] == "old"
+    finally:
+        DatabaseManager.reset_instance()
+
+
 @contextmanager
 def count_selects(workspace):
     statements = []

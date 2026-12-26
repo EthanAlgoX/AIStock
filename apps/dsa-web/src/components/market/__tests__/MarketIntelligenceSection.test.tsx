@@ -304,6 +304,57 @@ describe('MarketIntelligenceSection', () => {
     expect(partial.queryByText(/股票池规模|候选数量|数据时点/)).toBeNull();
   });
 
+  it('keeps same-name tasks distinct when adding and removing subscriptions', async () => {
+    const tasks = ['ac123456aa', 'bc123456bb', 'cc123456cc', 'dc123456dd'].map(id => ({
+      id, name: '收盘复盘', market: 'CN', kind: 'research', enabled: true, createdAt: '2026-01-02T08:00:00Z',
+    }));
+    api.listWorkspaceTasks.mockResolvedValue(tasks);
+    api.getMarketDashboard.mockResolvedValue({
+      market: 'CN', widgetIds: ['subscriptions'], newsSourceIds: [], newsKeywords: [],
+      subscriptions: tasks.slice(0, 2).map(task => ({
+        id: 'sub-' + task.id, title: task.name, task, taskId: task.id, enabled: true, schedules: [],
+      })),
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: '管理订阅' }));
+    const first = await screen.findByRole('option', { name: /收盘复盘.*#cc123456.*创建时间/ });
+    const second = screen.getByRole('option', { name: /收盘复盘.*#dc123456.*创建时间/ });
+    expect(first).toHaveAttribute('value', 'cc123456cc');
+    expect(second).toHaveAttribute('value', 'dc123456dd');
+    fireEvent.change(second.closest('select')!, { target: { value: 'dc123456dd' } });
+    fireEvent.click(screen.getByRole('button', { name: '添加订阅' }));
+    await waitFor(() => expect(api.createMarketSubscription).toHaveBeenCalledWith({
+      taskId: 'dc123456dd', title: '收盘复盘', market: 'CN',
+    }));
+    const remove = screen.getByRole('button', { name: /移除订阅 收盘复盘.*#bc123456/ });
+    await waitFor(() => expect(remove).toBeEnabled());
+    fireEvent.click(remove);
+    await waitFor(() => expect(api.deleteMarketSubscription).toHaveBeenCalledWith('sub-bc123456bb'));
+  });
+
+  it('distinguishes manual and paused subscriptions from pending schedules and allows direct management', async () => {
+    const base = { enabled: true, task: { kind: 'research' }, latestArtifact: null };
+    api.getMarketDashboard.mockResolvedValue({
+      market: 'CN', widgetIds: ['subscriptions'], newsSourceIds: [], newsKeywords: [],
+      subscriptions: [
+        { ...base, id: 'legacy', title: '旧订阅', schedules: [] },
+        { ...base, id: 'paused', title: '暂停的分析', schedules: [{ enabled: false }] },
+        { ...base, id: 'scheduled', title: '每日分析', schedules: [{ enabled: true }] },
+      ],
+    });
+    renderPage();
+    const manual = within((await screen.findByText('旧订阅')).closest('article')!);
+    expect(manual.getByText('仅手动运行')).toBeVisible();
+    expect(screen.getByText('计划已暂停')).toBeVisible();
+    expect(screen.getAllByText('等待首次运行')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '管理订阅' }));
+    const remove = await screen.findByRole('button', { name: '移除订阅 旧订阅' });
+    fireEvent.click(remove);
+    await waitFor(() => expect(screen.queryByText('旧订阅')).not.toBeInTheDocument());
+    expect(api.deleteMarketSubscription).toHaveBeenCalledWith('legacy');
+    expect(screen.getAllByText('暂停的分析')).toHaveLength(2);
+  });
+
   it('shows an honest market-specific empty state and can reload persisted data', async () => {
     api.getList.mockResolvedValue({ total: 0, page: 1, limit: 50, items: [] });
     renderPage();

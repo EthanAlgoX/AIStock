@@ -587,6 +587,30 @@ describe('ChatPage', () => {
     expect(mockGetStatus).toHaveBeenCalledTimes(1);
   });
 
+  it('offers a demo and direct setup when no default model is configured', async () => {
+    const noModel = {
+      backend: 'litellm', available: false, experimental: false,
+      errorCode: 'capability_unsupported', message: 'no_agent_primary',
+    } as const;
+    mockGetStatus.mockResolvedValueOnce(noModel).mockResolvedValueOnce(noModel);
+    const router = createMemoryRouter([
+      { path: '/chat', element: <ChatPage /> },
+      { path: '/settings', element: <div>模型设置</div> },
+    ], { initialEntries: ['/chat'] });
+    render(<RouterProvider router={router} />);
+    const setup = await screen.findByRole('button', { name: '配置模型' });
+    expect(screen.getByRole('button', { name: '体验示例报告' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/重新检查后仍未找到/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新检查' }));
+    await screen.findByText(/重新检查后仍未找到/);
+    expect(mockGetStatus).toHaveBeenCalledTimes(2);
+    fireEvent.click(setup);
+    await screen.findByText('模型设置');
+    expect(router.state.location.search).toBe('?tab=model&setup=channels');
+    expect(mockStartStream).not.toHaveBeenCalled();
+  });
+
   it('blocks sending only when backend status confirms unavailability and links to Agent settings', async () => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',

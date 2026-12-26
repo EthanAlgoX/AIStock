@@ -49,7 +49,7 @@ async function openWorkspaceConfig() {
   render(<MemoryRouter initialEntries={["/trading?view=manage"]}><TradingWorkspacePage /></MemoryRouter>);
   fireEvent.click(screen.getByRole("button", { name: "配置策略" }));
   fireEvent.change(screen.getByRole("textbox", { name: "策略名称" }), { target: { value: "预览回归" } });
-  const input = screen.getByRole("textbox", { name: "股票池（可选，名称或代码，最多 12 只）" });
+  const input = screen.getByRole("textbox", { name: "股票池（名称或代码，最多 12 只）" });
   fireEvent.change(input, { target: { value: "600519" } });
   await screen.findByRole("option", { name: "内置网格" });
   return input;
@@ -64,6 +64,74 @@ beforeEach(() => {
 });
 
 describe("TradingAgentConfig preview ownership", () => {
+  it("blocks a valid code combined with an incomplete CN code until corrected", async () => {
+    const input = await openWorkspaceConfig();
+    const previewButton = screen.getByRole("button", { name: "预览股票范围" });
+    const saveButton = screen.getByRole("button", { name: "保存策略" });
+    fireEvent.change(input, { target: { value: "600519,123" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("股票代码格式不正确");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(previewButton).toBeDisabled();
+    expect(saveButton).toBeDisabled();
+    expect(api.previewUniverse).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "600519,000001" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(previewButton).toBeEnabled();
+    expect(saveButton).toBeEnabled();
+    api.previewUniverse.mockResolvedValue(preview("600519"));
+    fireEvent.click(previewButton);
+    await screen.findByText(/已预览/);
+    expect(api.previewUniverse).toHaveBeenCalledWith("CN", expect.objectContaining({ symbols: ["600519", "000001"] }));
+  });
+
+  it("blocks mixed markets and a blank fixed pool, then accepts a single market", async () => {
+    const input = await openWorkspaceConfig();
+    const previewButton = screen.getByRole("button", { name: "预览股票范围" });
+    fireEvent.change(input, { target: { value: "600519,AAPL" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("包含多个市场");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(previewButton).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.click(previewButton);
+    expect(screen.getByRole("alert")).toHaveTextContent("至少填写一只股票");
+    expect(api.previewUniverse).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "600519" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    api.previewUniverse.mockResolvedValue(preview("600519"));
+    fireEvent.click(previewButton);
+    await screen.findByText(/已预览/);
+    expect(api.previewUniverse).toHaveBeenCalledWith("CN", expect.objectContaining({ symbols: ["600519"] }));
+  });
+
+  it.each([
+    { symbols: [], alreadySelected: false },
+    { symbols: ["600519"], alreadySelected: true },
+  ])("restores holdings restrictions without treating the last preview as a filter ($alreadySelected)", async ({ symbols, alreadySelected }) => {
+    const scope = { mode: "holdings", symbols, accountId: 1, query: "", maxCandidates: 12 } as const;
+    const universe = { ...preview("600519"), scope };
+    api.definitions.mockResolvedValue([{ id: 1, name: config.name, config: {
+      ...config, symbols: ["600519"], scopeRefresh: "daily", universe,
+    }}]);
+    api.holdings.mockResolvedValue([{symbol: "600519", quantity: 100}, {symbol: "000001", quantity: 200}]);
+    api.previewUniverse.mockResolvedValue(universe);
+    render(<MemoryRouter initialEntries={["/trading?strategy=1"]}><TradingWorkspacePage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole("button", {name: "修改配置"}));
+    const first = await screen.findByRole("checkbox", {name: /600519/});
+    expect(first).toHaveProperty("checked", alreadySelected);
+    expect(screen.getByRole("checkbox", {name: /000001/})).not.toBeChecked();
+    expect(screen.getByRole("textbox", {name: /股票池/})).toHaveValue("");
+    fireEvent.change(screen.getByLabelText("策略名称"), {target: {value: "只改名称"}});
+    fireEvent.click(screen.getByRole("button", {name: "预览股票范围"}));
+    await screen.findByText(/已预览/);
+    expect(api.previewUniverse).toHaveBeenCalledWith("CN", expect.objectContaining({symbols, accountId: 1}));
+    if (alreadySelected) {
+      fireEvent.click(first);
+      fireEvent.click(screen.getByRole("button", {name: "预览股票范围"}));
+      await screen.findByText(/已预览/);
+      expect(api.previewUniverse).toHaveBeenLastCalledWith("CN", expect.objectContaining({symbols: []}));
+    }
+  });
   it("ignores a failed old preview after editing the real outer input and saves a new preview", async () => {
     const old = deferred<UniversePreview>();
     api.previewUniverse.mockReturnValueOnce(old.promise).mockResolvedValueOnce(preview("000001"));

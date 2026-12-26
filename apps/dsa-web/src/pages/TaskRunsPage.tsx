@@ -1,3 +1,4 @@
+import { formatTradingError } from "../api/error";
 import { pollWhileVisible } from "../utils/visiblePolling";
 import { useUiLanguage } from "../contexts/UiLanguageContext";
 import { uiLocale } from "../utils/uiLanguage";
@@ -129,7 +130,7 @@ export default function TaskRunsPage() {
           const tone = workspaceRunTone(run);
           return <article key={run.id} className="grid min-w-0 gap-3 py-4 md:grid-cols-[2.5rem_minmax(0,1fr)_10rem_8rem] md:items-center">
             <span className="flex h-9 w-9 items-center justify-center rounded-[9px] border border-border bg-background text-secondary-text"><Icon className="h-4 w-4" /></span>
-            <div className="min-w-0"><p className="break-words text-sm font-semibold text-foreground">{run.taskSnapshot?.name || uiLiteral(meta.label)}</p><p className="mt-1 text-xs text-secondary-text">{uiLiteral(meta.label)} · {run.taskSnapshot?.market || "—"}</p>{run.errorMessage ? <p className="mt-1 break-words text-xs text-danger">{uiLiteral(run.errorMessage)}</p> : null}</div>
+            <div className="min-w-0"><p className="break-words text-sm font-semibold text-foreground">{run.taskSnapshot?.name || uiLiteral(meta.label)}</p><p className="mt-1 text-xs text-secondary-text">{uiLiteral(meta.label)} · {run.taskSnapshot?.market || "—"}</p>{run.errorMessage ? <p className="mt-1 break-words text-xs text-danger">{uiLiteral(formatTradingError(run.errorMessage))}</p> : null}</div>
             <div className="text-xs text-secondary-text"><p className="flex items-center gap-1.5"><Clock3 className="h-3.5 w-3.5" />{formatTime(run.startedAt || run.createdAt, uiLocale(language))}</p><p className="mt-1 text-muted-text">{String(run.taskSnapshot.subject?.stock || run.taskSnapshot.subject?.symbol || "")}</p></div>
             <div className="sm:text-right"><p className={`text-xs font-medium ${tone}`}>{uiLiteral(workspaceRunLabel(run))}</p><p className="mt-1 text-[11px] text-muted-text">{run.triggerType === "schedule" ? uiLiteral("定时触发") : uiLiteral("手动触发")}</p><Link to={`/runs/${run.id}`} className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"><UiLiteral text={"查看详情 "} /><ArrowRight className="h-3 w-3" /></Link></div>
           </article>;

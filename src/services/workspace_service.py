@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
-from sqlalchemy import and_, case, desc, func, or_, select, update
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 
 from src.agent.capability_grants import (
     FINANCIAL_MCP_SERVER_NAME,
@@ -2489,6 +2489,9 @@ class WorkspaceService:
             )).scalar_one_or_none()
             if existing:
                 existing.title = title[:160]
+                # An explicit dashboard subscription survives subsequent
+                # schedule deletion, even if the first link was automatic.
+                existing.schedule_managed = False
                 existing.enabled = bool(payload.get("enabled", True))
                 existing.updated_at = utc_naive_now()
                 row = existing
@@ -2512,7 +2515,8 @@ class WorkspaceService:
     def update_market_subscription(self, subscription_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self.db.session_scope() as session:
             row = session.get(WorkspaceMarketSubscriptionRecord, subscription_id)
-            if not row:
+            task = session.get(WorkspaceTaskRecord, row.task_id) if row else None
+            if not task or task.archived_at:
                 raise WorkspaceError("market_subscription_not_found", "市场看板订阅不存在。", 404)
             if "title" in payload:
                 title = str(payload.get("title") or "").strip()
@@ -2646,9 +2650,10 @@ class WorkspaceService:
                     WorkspaceMarketSubscriptionRecord.market == dashboard_market,
                 )).scalar_one_or_none()
                 if subscription:
-                    subscription.title = title
-                    subscription.enabled = True
-                    subscription.updated_at = utc_naive_now()
+                    if subscription.schedule_managed:
+                        subscription.title = title
+                        subscription.enabled = True
+                        subscription.updated_at = utc_naive_now()
                 else:
                     position = session.execute(select(func.count(WorkspaceMarketSubscriptionRecord.id)).where(
                         WorkspaceMarketSubscriptionRecord.market == dashboard_market,
@@ -2658,6 +2663,7 @@ class WorkspaceService:
                         task_id=task_id,
                         market=dashboard_market,
                         title=title,
+                        schedule_managed=True,
                         enabled=True,
                         position=int(position or 0),
                     ))
@@ -2668,9 +2674,15 @@ class WorkspaceService:
 
     def update_schedule(self, schedule_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self.db.session_scope() as session:
-            row = session.get(WorkspaceScheduleRecord, schedule_id)
-            if not row:
+            pair = session.execute(select(WorkspaceScheduleRecord, WorkspaceTaskRecord.enabled)
+                .join(WorkspaceTaskRecord, WorkspaceTaskRecord.id == WorkspaceScheduleRecord.task_id)
+                .where(WorkspaceScheduleRecord.id == schedule_id, WorkspaceTaskRecord.archived_at.is_(None))
+            ).one_or_none()
+            if not pair:
                 raise WorkspaceError("schedule_not_found", "定时计划不存在。", 404)
+            row, task_enabled = pair
+            if payload.get("enabled") and not task_enabled:
+                raise WorkspaceError("task_disabled", "任务已停用，不能启用定时计划。", 409)
             self._require_editable_task(session, row.task_id)
             previous_timing = (row.run_at, row.interval_minutes, row.interval_days, row.timezone, row.enabled)
             if "intervalDays" in payload:
@@ -2701,7 +2713,19 @@ class WorkspaceService:
             row = session.get(WorkspaceScheduleRecord, schedule_id)
             if not row:
                 raise WorkspaceError("schedule_not_found", "定时计划不存在。", 404)
+            task_id = row.task_id
             session.delete(row)
+            session.flush()
+            # Dashboard cards belong to tasks, not to a particular trigger.
+            # Keep independent subscriptions and all historical runs/artifacts.
+            other_schedule = select(WorkspaceScheduleRecord.id).where(
+                WorkspaceScheduleRecord.task_id == task_id,
+            ).exists()
+            session.execute(delete(WorkspaceMarketSubscriptionRecord).where(
+                WorkspaceMarketSubscriptionRecord.task_id == task_id,
+                WorkspaceMarketSubscriptionRecord.schedule_managed.is_(True),
+                ~other_schedule,
+            ).execution_options(synchronize_session=False))
             return {"id": schedule_id, "deleted": True}
 
     @staticmethod
@@ -2739,6 +2763,7 @@ class WorkspaceService:
         claimed = []
         with self.db.session_scope() as session:
             rows = session.execute(select(WorkspaceScheduleRecord).where(
+                workspace_dispatch.has_current_task(),
                 WorkspaceScheduleRecord.enabled.is_(True), WorkspaceScheduleRecord.next_run_at <= now,
                 or_(WorkspaceScheduleRecord.claimed_at.is_(None), WorkspaceScheduleRecord.claimed_at < now - workspace_dispatch.LEASE),
             ).order_by(WorkspaceScheduleRecord.next_run_at).limit(20)).scalars().all()
@@ -2749,6 +2774,7 @@ class WorkspaceService:
                 # edit may have changed it before this transaction obtains a write lock.
                 changed = session.execute(update(WorkspaceScheduleRecord).where(
                     WorkspaceScheduleRecord.id == row.id,
+                    workspace_dispatch.has_current_task(),
                     WorkspaceScheduleRecord.enabled.is_(True),
                     WorkspaceScheduleRecord.next_run_at == row.next_run_at,
                     WorkspaceScheduleRecord.next_run_at <= now,

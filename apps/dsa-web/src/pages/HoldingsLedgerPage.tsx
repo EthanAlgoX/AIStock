@@ -21,6 +21,14 @@ export default function HoldingsLedgerPage() {
   const items = current?.items || [];
   const error = current?.error || '';
   const total = current?.total ?? result?.total ?? 0;
+  const columns: { label: string; value: (trade: PortfolioTradeListItem) => string | number }[] = [
+    { label: l('日期', 'Date'), value: row => row.tradeDate },
+    { label: l('账户', 'Account'), value: row => `#${row.accountId}` },
+    { label: l('股票', 'Stock'), value: row => row.symbol },
+    { label: l('方向', 'Side'), value: row => row.side === 'buy' ? l('买入', 'Buy') : l('卖出', 'Sell') },
+    { label: l('股数', 'Shares'), value: row => row.quantity },
+    { label: l('价格', 'Price'), value: row => `${row.price} ${row.currency}` },
+  ];
 
   useEffect(() => {
     let mounted = true;
@@ -42,11 +50,24 @@ export default function HoldingsLedgerPage() {
       {error && <p role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 text-sm text-danger">{error}<button className="btn-secondary" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button></p>}
       {loading ? <p role="status" className="py-10 text-sm text-secondary-text">{t('common.loading')}</p> : <>
         <div className="max-w-full overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead><tr className="border-b border-border">{[l('日期', 'Date'), l('账户', 'Account'), l('股票', 'Stock'), l('方向', 'Side'), l('股数', 'Shares'), l('价格', 'Price')].map(heading => <th scope="col" className="whitespace-nowrap px-3 py-3 font-medium" key={heading}>{heading}</th>)}</tr></thead>
-            <tbody>{items.map(row => <tr key={row.id} className="border-b border-border/60 last:border-0">
-              <td className="whitespace-nowrap px-3 py-4">{row.tradeDate}</td><td className="px-3 py-4">#{row.accountId}</td><td className="px-3 py-4">{row.symbol}</td><td className="px-3 py-4">{row.side === 'buy' ? l('买入', 'Buy') : l('卖出', 'Sell')}</td><td className="px-3 py-4 tabular-nums">{row.quantity}</td><td className="whitespace-nowrap px-3 py-4 tabular-nums">{row.price} {row.currency}</td>
-            </tr>)}</tbody>
+          <table className="w-full text-left text-sm max-sm:block">
+            <thead className="max-sm:sr-only">
+              <tr className="border-b border-border">
+                {columns.map(({ label }) => <th key={label} scope="col" className="whitespace-nowrap px-3 py-3 font-medium">{label}</th>)}
+              </tr>
+            </thead>
+            <tbody className="max-sm:block">
+              {items.map(row => (
+                <tr key={row.id} className="border-b border-border/60 last:border-0 max-sm:grid max-sm:grid-cols-2 max-sm:gap-3 max-sm:py-4">
+                  {columns.map(({ label, value }) => (
+                    <td key={label} className="min-w-0 tabular-nums [overflow-wrap:anywhere] sm:whitespace-nowrap sm:px-3 sm:py-4">
+                      <span aria-hidden="true" className="mb-1 block text-xs text-secondary-text sm:hidden">{label}</span>
+                      {value(row)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
           </table>
         </div>
         {!items.length && !error && <p className="py-8 text-sm text-secondary-text">{l('暂无交易记录', 'No transactions yet')}</p>}

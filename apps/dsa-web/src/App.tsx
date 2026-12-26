@@ -1,12 +1,13 @@
 import apiClient from './api';
 import type React from "react";
-import { lazy, useEffect } from "react";
+import { lazy, useEffect, useLayoutEffect, useRef } from "react";
 import {
   BrowserRouter as Router,
   Navigate,
   Route,
   Routes,
   useLocation,
+  useNavigationType,
   Link,
 } from "react-router-dom";
 import { ApiErrorAlert, Shell, AppPage, PageHeader } from "./components/common";
@@ -62,6 +63,18 @@ function ManagedCapabilitiesPage() {
 
 const AppContent: React.FC = () => {
   const location = useLocation();
+  const navigation = useNavigationType();
+  const previousPath = useRef(location.pathname);
+
+  // Reset page navigation before destination forms focus their first control.
+  // Leave browser history, anchors and in-page filter updates alone.
+  useLayoutEffect(() => {
+    if (previousPath.current === location.pathname) return;
+    previousPath.current = location.pathname;
+    if (navigation !== 'POP' && !window.location.hash && (window.scrollX || window.scrollY)) {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    }
+  }, [location.pathname, navigation]);
   const { authEnabled, loggedIn, isLoading, loadError, refreshStatus, role } =
     useAuth();
   const { t } = useUiLanguage();

@@ -20,6 +20,53 @@ def fixed():
     return dict(mode='fixed', symbols=['AAPL'], query='', maxCandidates=12)
 
 
+@pytest.mark.parametrize("mode", ["fixed", "holdings", "custom"])
+def test_preview_rejects_mixed_symbol_restrictions(workspace, mode):
+    agent = TradingAgentService(workspace.db)
+    with patch.object(agent, "resolve") as resolve, pytest.raises(ValueError, match="市场不一致"):
+        agent.preview("CN", dict(mode=mode, symbols=["600519", "AAPL"], query="银行", accountId=1))
+    resolve.assert_not_called()
+
+
+def test_preview_requires_symbols_for_fixed_scope(workspace):
+    agent = TradingAgentService(workspace.db)
+    with pytest.raises(ValueError, match="至少填写一只股票"):
+        agent.preview("CN", dict(mode="fixed", symbols=[], query=""))
+
+
+@pytest.mark.parametrize("mode", ["fixed", "holdings", "custom"])
+def test_preview_and_save_reject_incomplete_cn_codes(workspace, mode):
+    symbols = ["600519", "123"]
+    agent = TradingAgentService(workspace.db)
+    with patch.object(agent, "resolve") as resolve, pytest.raises(ValueError, match="股票代码格式不正确"):
+        agent.preview("CN", dict(mode=mode, symbols=symbols, query="银行", accountId=1))
+    resolve.assert_not_called()
+    with pytest.raises(ValueError, match="股票代码格式不正确"):
+        SimulationPortfolioService(workspace.db)._prepare_config(config(market="CN", symbols=symbols, lotSize=100))
+
+
+def test_preview_does_not_store_invalid_holdings(workspace):
+    agent = TradingAgentService(workspace.db)
+    with patch.object(agent, "holdings", return_value=[{"symbol": "123"}]), patch.object(agent, "store") as store:
+        with pytest.raises(ValueError, match="股票代码格式不正确"):
+            agent.preview("CN", dict(mode="holdings", symbols=[], accountId=1))
+    store.assert_not_called()
+
+
+@pytest.mark.parametrize(("market", "symbols", "expected"), [
+    ("CN", ["600519.SH", "sh600519", "SZ.000001", "920748.BJ"], ["600519", "000001", "920748"]),
+    ("HK", ["00700", "700.HK", "hk1810"], ["HK00700", "HK01810"]),
+    ("US", [" aapl ", "BRK.B", "BRK-B"], ["AAPL", "BRK.B", "BRK-B"]),
+    ("JP", ["7203.t"], ["7203.T"]),
+    ("KR", ["005930.ks", "247540.KQ"], ["005930.KS", "247540.KQ"]),
+    ("TW", ["2330.tw", "6505.TWO"], ["2330.TW", "6505.TWO"]),
+])
+def test_preview_and_save_keep_supported_symbol_formats(workspace, market, symbols, expected):
+    preview = TradingAgentService(workspace.db).preview(market, dict(fixed(), symbols=symbols))
+    saved = SimulationPortfolioService(workspace.db)._prepare_config(config(market=market, symbols=symbols, lotSize=100))
+    assert [item["code"] for item in preview["candidates"]] == saved["symbols"] == expected
+
+
 def test_industry_filter_precedes_sampling_and_preserves_market_cap(workspace):
     captured = []
     rows = [dict(code=f'{600000+i}', industry='银行', total_mv=1e12) for i in range(80)]

@@ -1,3 +1,4 @@
+import { formatTradingError } from "../api/error";
 import { useUiLanguage } from "../contexts/UiLanguageContext";
 import { uiLocale } from "../utils/uiLanguage";
 import { useUiLiteral } from '../hooks/useUiLiteral';
@@ -139,7 +140,7 @@ export default function TaskRunDetailPage() {
       </section>
       <RunStages run={run} />
       {run.outcome && <p role="status" className={`text-sm leading-6 ${statusTone}`}>{uiLiteral(run.outcome.message)}</p>}
-      {run.errorMessage ? <p role="alert" className="rounded-[12px] border border-danger/25 bg-danger/5 px-4 py-3 text-sm text-danger">{uiLiteral(run.errorMessage)}</p> : null}
+      {run.errorMessage ? <p role="alert" className="rounded-[12px] border border-danger/25 bg-danger/5 px-4 py-3 text-sm text-danger">{uiLiteral(formatTradingError(run.errorMessage))}</p> : null}
 
       <section className="overflow-hidden rounded-[12px] border border-border bg-card" aria-labelledby="run-context-title">
         <div className="border-b border-border px-5 py-4"><h2 id="run-context-title" className="text-sm font-semibold text-foreground"><UiLiteral text={"运行上下文"} /></h2></div>

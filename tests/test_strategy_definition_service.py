@@ -272,6 +272,9 @@ class StrategyDefinitionServiceTest(unittest.TestCase):
             if item["productRole"] == "configured"
         }
         self.assertEqual(len(complete), 40)
+        self.assertEqual(complete["单股研究 · A股配置"]["currentFixedSkillIds"], [])
+        self.assertEqual(complete["成长质量研究 · A股配置"]["currentFixedSkillIds"], ["growth_quality"])
+        self.assertEqual(complete["单股研究 · 加密货币配置"]["currentScreeningMarket"], "crypto")
         for label, market in (("港股", "hk"), ("美股", "us")):
             version = self.service.get_version(complete[f"单股研究 · {label}配置"]["currentPublishedVersionId"])
             self.assertEqual(version["screeningPolicy"]["market"], market)

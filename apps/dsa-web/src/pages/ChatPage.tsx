@@ -318,6 +318,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
   const [agentStatus, setAgentStatus] = useState<AgentStatusResponse | null>(null);
   const [agentStatusError, setAgentStatusError] = useState<string | null>(null);
   const [agentStatusChecking, setAgentStatusChecking] = useState(true);
+  const [modelRechecked, setModelRechecked] = useState(false);
   const [runElapsedSeconds, setRunElapsedSeconds] = useState(0);
   const runtimeOwnsStockContext = agentStatus?.backend === 'codex_app_server' || agentStatus?.backend === 'external_runtime';
   const { index: stockIndex } = useStockIndex(
@@ -574,6 +575,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
   }, [syncScrollState, sessionId]);
 
   useEffect(() => {
+    if (!messages.length && !progressSteps.length && !loading) return;
     const behavior = pendingScrollBehaviorRef.current;
     const shouldAutoScroll = shouldStickToBottomRef.current;
     if (!shouldAutoScroll) {
@@ -780,6 +782,9 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
   const skillLimitReached = selectedSkillIds.length >= MAX_SELECTED_SKILLS;
   const agentConfirmedUnavailable = Boolean(agentStatus && !agentStatus.available);
   const agentAvailable = Boolean(agentStatus?.available) && !agentStatusChecking;
+  const needsModel = agentConfirmedUnavailable && agentStatus?.message === 'no_agent_primary';
+  const showSetup = needsModel && !messages.length && !loading && !expertChat.running && !input.trim();
+  const configureModel = () => navigate('/settings?tab=model&setup=channels');
   const agentUnavailableMessage = agentStatus?.errorCode === 'agent_mode_disabled'
     ? t('chat.agentModeDisabled')
     : agentStatus?.errorCode === 'platform_unsupported'
@@ -1558,8 +1563,37 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
             testId="chat-message-scroll"
           >
             <div className={cn('mx-auto w-full min-w-0 max-w-5xl space-y-6', messages.length === 0 && !loading && !expertChat.running && 'h-full')}>
-            {messages.length === 0 && !loading && !expertChat.running ? (
-              <div className="flex h-full items-center justify-center px-2 py-10">
+            {showSetup ? (
+              <section aria-labelledby="model-setup-title" className="mx-auto flex min-h-full max-w-xl flex-col justify-center py-5 md:py-10">
+                <h2 id="model-setup-title" className="text-xl font-semibold text-foreground">
+                  {uiLiteral('连接模型，开始个股研究')}
+                </h2>
+                <p className="mt-3 text-sm leading-6 text-secondary-text">
+                  {uiLiteral('尚未配置默认模型。添加模型渠道，测试连接并保存后，即可在这里提问。')}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center gap-3">
+                  <Button variant="primary" onClick={configureModel}>{uiLiteral('配置模型')}</Button>
+                  <Button variant="secondary" disabled={agentStatusChecking} onClick={() => {
+                    setModelRechecked(true);
+                    void loadAgentStatus();
+                  }}>
+                    {agentStatusChecking ? t('chat.statusCheckingTitle') : t('chat.recheckAgentStatus')}
+                  </Button>
+                </div>
+                {modelRechecked && (
+                  <p role="status" className="mt-3 text-sm text-secondary-text">
+                    {agentStatusChecking ? t('chat.statusCheckingTitle') : uiLiteral('重新检查后仍未找到默认模型。请确认已保存模型配置。')}
+                  </p>
+                )}
+                <div className="mt-7 border-t border-border pt-5">
+                  <p className="mb-3 text-sm leading-6 text-secondary-text">
+                    {uiLiteral('先用示例数据体验研究报告和专家讨论，无需配置模型。')}
+                  </p>
+                  <Button variant="secondary" onClick={() => navigate('/try')}>{uiLiteral('体验示例报告')}</Button>
+                </div>
+              </section>
+            ) : messages.length === 0 && !loading && !expertChat.running ? (
+              <div className="flex min-h-full items-center justify-center px-2 py-5">
                 <EmptyState
                   title={workspaceCopy.emptyTitle}
                   description={workspaceCopy.emptyDescription}
@@ -1758,7 +1792,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
           )}
 
           {/* Input area */}
-          <div className="relative z-20 shrink-0 border-t border-border/75 bg-card p-3 md:p-4">
+          <div hidden={showSetup} className="relative z-20 shrink-0 border-t border-border/75 bg-card p-3 md:p-4">
             <div className="mx-auto w-full max-w-5xl space-y-3">
               {chatError ? <ApiErrorAlert error={chatError} /> : null}
               {terminalStatus === 'cancelled' ? (
@@ -1780,8 +1814,8 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                 <div className="space-y-2">
                   <ApiErrorAlert
                     error={agentUnavailableError}
-                    actionLabel={t('chat.openAgentSettings')}
-                    onAction={() => navigate('/settings?category=agent')}
+                    actionLabel={needsModel ? uiLiteral('配置模型') : t('chat.openAgentSettings')}
+                    onAction={needsModel ? configureModel : () => navigate('/settings?category=agent')}
                   />
                   <Button variant="secondary" size="sm" onClick={() => void loadAgentStatus()}>
                     {t('chat.recheckAgentStatus')}

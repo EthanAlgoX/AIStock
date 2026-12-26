@@ -68,3 +68,20 @@ it("requires a choice for ambiguous names and does not guess unknown names", () 
   expect(p.candidates).toHaveLength(2);
   expect(resolveStrategyPool("不知道的公司", stocks)[0].stock).toBeNull();
 });
+it("keeps incomplete numeric codes as suggestions even with a single fuzzy hit", () => {
+  const [valid, partial] = resolveStrategyPool("600519,123", [
+    ...stocks,
+    { ...stocks[0], canonicalCode: "600123.SH", displayCode: "600123" },
+  ]);
+  expect(valid.stock?.code).toBe("600519");
+  expect(partial.invalidCode).toBe(true);
+  expect(partial.stock).toBeNull();
+  expect(partial.candidates.map((item) => item.canonicalCode)).toEqual(["600123.SH"]);
+});
+it("retains exact numeric catalog entries and complete market-specific codes", () => {
+  const pool = resolveStrategyPool("7203,00700,700.HK,005930.KS,2330.TW,BRK.B", [
+    ...stocks,
+    { ...stocks[0], market: "JP", canonicalCode: "7203.T", displayCode: "7203" },
+  ]);
+  expect(pool.map((entry) => entry.stock?.code)).toEqual(["7203.T", "HK00700", "HK00700", "005930.KS", "2330.TW", "BRK.B"]);
+});

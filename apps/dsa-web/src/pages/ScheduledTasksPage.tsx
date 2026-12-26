@@ -41,7 +41,7 @@ type TaskKind = ScheduledTaskKind;
 type ScheduledPlanKind = TaskKind | "market_analysis" | "industry_analysis";
 type MarketId = ScheduledTaskMarket;
 type ScheduleMode = "daily" | "interval";
-type ErrorField = "name" | "stock" | "objective" | "strategy" | "runAt" | "interval";
+type ErrorField = "name" | "stock" | "objective" | "strategy" | "runAt" | "interval" | "intervalDays";
 
 type ScheduleDraft = {
   kind: TaskKind;
@@ -291,7 +291,7 @@ export default function ScheduledTasksPage() {
   const [stockQuery, setStockQuery] = useState(() => initialDraft.stockName || initialDraft.stock);
   const [prefillSource, setPrefillSource] = useState(prefill?.sourceLabel || "");
   const [error, setError] = useState("");
-  const [errorField, setErrorField] = useState<ErrorField | null>(null);
+  const [errorField, setErrorField] = useState<ErrorField | "submit" | null>(null);
   const [savedMessage, setSavedMessage] = useState("");
   const stockIndex = useStockIndex(draft.kind === "research");
 
@@ -372,6 +372,21 @@ export default function ScheduledTasksPage() {
   const sourcePath = draft.kind === "research" ? "/stock-research" : draft.kind === "screening" ? "/screening" : "/trading?view=reports";
   const showBuilder = builderOpen || (!loadingPlans && !plansError && !plans.length);
   const mutating = saving || deleting !== null || updating !== null;
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    // The list above the form changes height when its request finishes.
+    if (!builderOpen || loadingPlans) return;
+    const frame = window.requestAnimationFrame(() => {
+      heading.current?.focus({ preventScroll: true });
+      heading.current?.scrollIntoView?.({ block: "start" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [builderOpen, loadingPlans]);
+
+  const fieldError = (field: ErrorField | "submit") => errorField === field && error
+    ? <span id="schedule-form-error" role="alert" className="mt-1 block text-sm text-danger">{uiLiteral(error)}</span>
+    : null;
+
   const planTime = (value: string | null | undefined, timezone: string) => {
     if (!value) return "—";
     const date = new Date(value);
@@ -420,13 +435,14 @@ export default function ScheduledTasksPage() {
   };
 
   const validate = (): { message: string; field: ErrorField } | null => {
-    if (!Number.isInteger(Number(draft.intervalDays)) || Number(draft.intervalDays) < 1 || Number(draft.intervalDays) > 365) return { message: l("运行周期必须为 1 至 365 天的整数。", "Run interval must be a whole number from 1 to 365 days."), field: "runAt" };
     if (!draft.name.trim()) return { message: "请先填写计划名称。", field: "name" };
+    if (draft.name.trim().length > 160) return { message: l("计划名称不能超过 160 个字符。", "Use at most 160 characters for the plan name."), field: "name" };
     if (draft.kind === "research" && !draft.stock.trim()) return { message: "请从股票目录选择需要定时分析的股票。", field: "stock" };
     if (draft.kind === "screening" && !draft.objective.trim()) return { message: "请描述定时选股使用的筛选目标。", field: "objective" };
     if (draft.kind === "trading" && !draft.strategyRef) return { message: "请先选择一个已保存的交易提案任务。", field: "strategy" };
+    if (draft.scheduleMode === "daily" && (!Number.isInteger(Number(draft.intervalDays)) || Number(draft.intervalDays) < 1 || Number(draft.intervalDays) > 365)) return { message: l("运行周期必须为 1 至 365 天的整数。", "Run interval must be a whole number from 1 to 365 days."), field: "intervalDays" };
     if (draft.scheduleMode === "daily" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.runAt)) return { message: "请设置有效的每日运行时间。", field: "runAt" };
-    if (draft.kind === "trading" && draft.scheduleMode === "interval" && Number(draft.intervalMinutes) < 5) return { message: "交易策略运行间隔不能少于 5 分钟。", field: "interval" };
+    if (draft.scheduleMode === "interval" && (!Number.isInteger(Number(draft.intervalMinutes)) || Number(draft.intervalMinutes) < 5 || Number(draft.intervalMinutes) > 10080)) return { message: l("运行间隔必须在 5 分钟到 7 天之间。", "Choose an interval of 5 minutes to 7 days."), field: "interval" };
     return null;
   };
 
@@ -436,12 +452,17 @@ export default function ScheduledTasksPage() {
     if (validationError) {
       setError(validationError.message);
       setErrorField(validationError.field);
-      window.requestAnimationFrame(() => document.getElementById(`schedule-field-${validationError.field}`)?.focus());
+      window.requestAnimationFrame(() => {
+        const control = document.getElementById(`schedule-field-${validationError.field}`);
+        control?.focus({ preventScroll: true });
+        control?.scrollIntoView?.({ block: "center" });
+      });
       return;
     }
     operation.current = true;
     setSaving(true);
     setError("");
+    setErrorField(null);
     setSavedMessage("");
     const draftKey = JSON.stringify([draft, language]);
     try {
@@ -471,7 +492,7 @@ export default function ScheduledTasksPage() {
         name: draft.name.trim(),
         scheduleMode: draft.scheduleMode,
         runAt: draft.scheduleMode === "daily" ? draft.runAt : undefined,
-        intervalDays: Number(draft.intervalDays),
+        intervalDays: draft.scheduleMode === "daily" ? Number(draft.intervalDays) : 1,
         intervalMinutes: draft.scheduleMode === "interval" ? Number(draft.intervalMinutes) : undefined,
         timezone: getMarket(draft.market).timezone,
         publishToMarket: draft.publishToMarket,
@@ -488,6 +509,7 @@ export default function ScheduledTasksPage() {
       setDraft((current) => ({ ...DEFAULT_DRAFT, kind: current.kind, market: current.market, scheduleMode: current.kind === "trading" ? current.scheduleMode : "daily", publishToMarket: current.kind === "research" }));
       setPrefillSource("");
     } catch {
+      setErrorField("submit");
       setError("计划注册失败，请检查任务能力和调度配置。");
     } finally {
       operation.current = false;
@@ -500,6 +522,7 @@ export default function ScheduledTasksPage() {
     operation.current = true;
     setDeleting(id);
     setError("");
+    setErrorField(null);
     setSavedMessage("");
     try {
       await workspaceApi.deleteSchedule(id);
@@ -519,6 +542,7 @@ export default function ScheduledTasksPage() {
     operation.current = true;
     setUpdating(plan.id);
     setError("");
+    setErrorField(null);
     setSavedMessage("");
     try {
       const schedule = await workspaceApi.updateSchedule(plan.id, { enabled: !plan.enabled });
@@ -599,19 +623,23 @@ export default function ScheduledTasksPage() {
                 </dd>
               </div>}
             </dl>
-            <div className="flex flex-wrap items-start gap-2"><button type="button" disabled={mutating} onClick={() => void togglePlan(plan)} className="btn-secondary">{uiLiteral(plan.enabled ? '暂停计划' : '启用计划')}</button><button type="button" disabled={mutating} onClick={() => setPendingDelete(plan)} className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-secondary-text hover:bg-danger/10 hover:text-danger disabled:opacity-50" aria-label={uiLiteral(`删除计划 ${plan.name}`)}><Trash2 className="h-4 w-4" aria-hidden="true" /></button></div>
+            <div className="flex flex-wrap items-start gap-2"><button type="button" disabled={mutating} onClick={() => void togglePlan(plan)} className="btn-secondary">{uiLiteral(plan.enabled ? '暂停计划' : '启用计划')}</button><button type="button" disabled={mutating} onClick={() => { setError(""); setErrorField(null); setPendingDelete(plan); }} className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-secondary-text hover:bg-danger/10 hover:text-danger disabled:opacity-50" aria-label={uiLiteral(`删除计划 ${plan.name}`)}><Trash2 className="h-4 w-4" aria-hidden="true" /></button></div>
           </article>;
         })}</div>}
         {!loadingPlans && !plansError && !plans.length && <div className="py-7 text-sm text-secondary-text"><h3 className="font-medium text-foreground"><UiLiteral text="还没有运行计划" /></h3><p className="mt-2 max-w-[65ch] leading-6">{uiLiteral('在下方选择任务类型并保存后，计划会注册到后端并按设定时间运行。')}</p></div>}
       </section>
       {plans.length > 0 && <p className="max-w-[75ch] text-xs leading-6 text-secondary-text">{uiLiteral('暂停或删除只影响后续调度，已领取或已启动的运行仍可能继续。')}</p>}
-      {error && <p id="schedule-form-error" role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm text-danger">{uiLiteral(error)}{error === '交易提案任务读取失败，请重试。' && <button className="btn-secondary" disabled={mutating || loadingPlans} onClick={() => setPlansRevision(value => value + 1)}>{t('common.retry')}</button>}</p>}
+      {error && !errorField && !pendingDelete && <p role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm text-danger">{uiLiteral(error)}{error === '交易提案任务读取失败，请重试。' && <button className="btn-secondary" disabled={mutating || loadingPlans} onClick={() => setPlansRevision(value => value + 1)}>{t('common.retry')}</button>}</p>}
       {savedMessage && <p role="status" className="text-sm text-success">{uiLiteral(savedMessage)}</p>}
       <ConfirmDialog isOpen={pendingDelete !== null} title={uiLiteral('确认删除计划')}
-        message={pendingDelete ? uiLiteral(`删除计划“${pendingDelete.name}”后将停止后续调度；已领取或已启动的运行仍可能继续。`) : ''}
+        message={pendingDelete && <>
+          {uiLiteral(`删除计划“${pendingDelete.name}”后将停止后续调度；已领取或已启动的运行仍可能继续。`)}{" "}
+          {l("删除该任务的最后一个计划时，会同时移除随计划创建的看板订阅。独立订阅和历史记录会保留。", "Removing the last plan also removes its automatic dashboard subscription. Independent subscriptions and history are kept.")}
+          {error && <span role="alert" className="mt-2 block text-danger">{uiLiteral(error)}</span>}
+        </>}
         confirmText={t('common.delete')} confirmDisabled={mutating} cancelDisabled={mutating} isDanger
         onConfirm={() => { if (pendingDelete) void deletePlan(pendingDelete.id); }}
-        onCancel={() => { if (!operation.current) setPendingDelete(null); }} />
+        onCancel={() => { if (!operation.current) { setPendingDelete(null); setError(""); } }} />
 
       {showBuilder && <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_280px]">
         <section id="schedule-builder" className="min-w-0 border-t border-border" aria-labelledby="schedule-builder-heading">
@@ -619,7 +647,7 @@ export default function ScheduledTasksPage() {
           <div className="border-b border-border/70 px-5 py-5 sm:px-6">
             <div className="flex items-center gap-2">
               <CalendarClock className="h-4 w-4 text-primary" aria-hidden="true" />
-              <h2 id="schedule-builder-heading" className="text-base font-semibold text-foreground"><UiLiteral text={"新建运行计划"} /></h2>
+              <h2 ref={heading} id="schedule-builder-heading" tabIndex={-1} className="scroll-mt-32 text-base font-semibold text-foreground"><UiLiteral text={"新建运行计划"} /></h2>
             </div>
             <p className="mt-1 text-sm text-secondary-text"><UiLiteral text={"先选择任务，再定义运行对象和触发节奏。"} /></p>
 
@@ -669,11 +697,11 @@ export default function ScheduledTasksPage() {
 
           <div className="border-b border-border/70 px-5 py-5 sm:px-6">
             <h3 className="text-sm font-semibold text-foreground"><UiLiteral text={"任务对象"} /></h3>
-            {draft.scheduleMode === "daily" && <label className="mt-4 block text-sm">{l("每隔几天运行", "Run every (days)")}<input type="number" min="1" max="365" step="1" required value={draft.intervalDays} onChange={e => updateDraft("intervalDays", e.target.value)} className="ml-3 w-24 rounded-lg border border-border bg-background p-2" /></label>}
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
               <label className="text-sm font-medium text-foreground">
                 <UiLiteral text={"计划名称"} /><input
                   id="schedule-field-name"
+                  aria-label={uiLiteral("计划名称")}
                   required
                   aria-invalid={errorField === "name"}
                   aria-describedby={errorField === "name" ? "schedule-form-error" : undefined}
@@ -682,6 +710,7 @@ export default function ScheduledTasksPage() {
                   placeholder={draft.kind === "research" ? uiLiteral("例如：每日贵州茅台复盘") : draft.kind === "screening" ? uiLiteral("例如：每日价值候选池") : uiLiteral("例如：趋势策略提案巡检")}
                   className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary"
                 />
+                {fieldError("name")}
               </label>
               <label className="text-sm font-medium text-foreground">
                 <UiLiteral text={"市场"} /><select value={draft.market} onChange={(event) => changeMarket(event.target.value as MarketId)} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary">
@@ -713,6 +742,7 @@ export default function ScheduledTasksPage() {
                     />
                     {stockIndex.loading ? <LoaderCircle className="absolute right-3 top-3 h-4 w-4 animate-spin text-muted-text" aria-hidden="true" /> : null}
                   </div>
+                  {fieldError("stock")}
                   {stockSuggestions.length ? (
                     <div className="mt-2 divide-y divide-border/60 overflow-hidden rounded-[9px] border border-border" role="listbox" aria-label={uiLiteral("股票搜索结果")}>
                       {stockSuggestions.map((stock) => (
@@ -735,7 +765,8 @@ export default function ScheduledTasksPage() {
             {draft.kind === "screening" ? (
               <>
                 <label className="mt-4 block text-sm font-medium text-foreground">
-                  <UiLiteral text={"选股目标"} /><textarea id="schedule-field-objective" required aria-invalid={errorField === "objective"} aria-describedby={errorField === "objective" ? "schedule-form-error" : undefined} value={draft.objective} onChange={(event) => updateDraft("objective", event.target.value)} placeholder={uiLiteral("例如：每天寻找盈利持续增长、估值低于行业中位数且近期无重大利空的公司")} className="mt-2 min-h-28 w-full resize-y rounded-[9px] border border-border bg-background px-3 py-2.5 text-sm leading-6 text-foreground outline-none focus:border-primary" />
+                  <UiLiteral text={"选股目标"} /><textarea id="schedule-field-objective" aria-label={uiLiteral("选股目标")} required aria-invalid={errorField === "objective"} aria-describedby={errorField === "objective" ? "schedule-form-error" : undefined} value={draft.objective} onChange={(event) => updateDraft("objective", event.target.value)} placeholder={uiLiteral("例如：每天寻找盈利持续增长、估值低于行业中位数且近期无重大利空的公司")} className="mt-2 min-h-28 w-full resize-y rounded-[9px] border border-border bg-background px-3 py-2.5 text-sm leading-6 text-foreground outline-none focus:border-primary" />
+                  {fieldError("objective")}
                 </label>
                 <div className="mt-4 grid gap-4 sm:grid-cols-2">
                   <label className="block text-sm font-medium text-foreground">
@@ -757,6 +788,7 @@ export default function ScheduledTasksPage() {
                 <label className="mt-4 block text-sm font-medium text-foreground">
                   <UiLiteral text={"交易提案计划"} /><select
                     id="schedule-field-strategy"
+                    aria-label={uiLiteral("交易提案计划")}
                     required
                     aria-invalid={errorField === "strategy"}
                     aria-describedby={errorField === "strategy" ? "schedule-form-error" : undefined}
@@ -773,6 +805,7 @@ export default function ScheduledTasksPage() {
                     <option value="">{tradingStrategies.length ? uiLiteral("选择已保存的交易提案任务") : uiLiteral("尚未保存交易提案任务")}</option>
                     {tradingStrategies.map((strategy) => <option key={strategy.id} value={strategy.id}>{strategy.name} · {strategy.versionLabel}</option>)}
                   </select>
+                  {fieldError("strategy")}
                 </label>
                 <p className="mt-2 text-xs leading-5 text-muted-text"><UiLiteral text={"计划绑定后端保存的交易任务版本；后续修改策略会生成新的 Task 版本，并保留每次 Run 的冻结快照。"} />{!tradingStrategies.length ? <> <UiLiteral text={" 请先"} /><Link to="/trading?view=reports" className="mx-1 font-medium text-primary hover:underline"><UiLiteral text={"保存交易提案任务"} /></Link>。</> : null}</p>
               </>
@@ -799,24 +832,38 @@ export default function ScheduledTasksPage() {
                 <button type="button" role="radio" aria-checked={draft.scheduleMode === "interval"} onClick={() => updateDraft("scheduleMode", "interval")} className={cn("rounded-[7px] px-3 py-1.5 text-xs font-medium transition-colors", draft.scheduleMode === "interval" ? "bg-primary text-primary-foreground" : "text-secondary-text hover:text-foreground")}><UiLiteral text={"按间隔运行"} /></button>
               </div>
             ) : (
-              <p className="mt-2 text-xs leading-5 text-muted-text"><UiLiteral text={"单股分析和选股每天运行一次，避免同一天重复生成大量报告或候选池。"} /></p>
+              <p className="mt-2 text-xs leading-5 text-muted-text">{l("每个周期在市场当地时间运行一次。填写 1 表示每天，2 表示每两天。", "Runs once per interval at local market time. Enter 1 for daily or 2 for every other day.")}</p>
             )}
 
-            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <div className={cn("mt-4 grid gap-4", draft.scheduleMode === "daily" ? "sm:grid-cols-3" : "sm:grid-cols-2")}>
+              {draft.scheduleMode === "daily" && (
+                <label className="text-sm font-medium text-foreground">
+                  {l("每隔几天运行", "Run every (days)")}
+                  <input id="schedule-field-intervalDays" type="number" min="1" max="365" step="1" required
+                    aria-label={l("每隔几天运行", "Run every (days)")}
+                    aria-invalid={errorField === "intervalDays"}
+                    aria-describedby={errorField === "intervalDays" ? "schedule-form-error" : undefined}
+                    value={draft.intervalDays} onChange={e => updateDraft("intervalDays", e.target.value)}
+                    className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary" />
+                  {fieldError("intervalDays")}
+                </label>
+              )}
               {draft.scheduleMode === "daily" ? (
                 <label className="text-sm font-medium text-foreground">
                   {l("运行时间", "Run time")}
-                  <input id="schedule-field-runAt" required aria-invalid={errorField === "runAt"} aria-describedby={errorField === "runAt" ? "schedule-form-error" : undefined} type="time" value={draft.runAt} onChange={(event) => updateDraft("runAt", event.target.value)} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary" />
+                  <input id="schedule-field-runAt" aria-label={l("运行时间", "Run time")} required aria-invalid={errorField === "runAt"} aria-describedby={errorField === "runAt" ? "schedule-form-error" : undefined} type="time" value={draft.runAt} onChange={(event) => updateDraft("runAt", event.target.value)} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary" />
+                  {fieldError("runAt")}
                 </label>
               ) : (
                 <label className="text-sm font-medium text-foreground">
-                  <UiLiteral text={"运行频率"} /><select id="schedule-field-interval" required aria-invalid={errorField === "interval"} aria-describedby={errorField === "interval" ? "schedule-form-error" : undefined} value={draft.intervalMinutes} onChange={(event) => updateDraft("intervalMinutes", event.target.value)} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary">
+                  <UiLiteral text={"运行频率"} /><select id="schedule-field-interval" aria-label={uiLiteral("运行频率")} required aria-invalid={errorField === "interval"} aria-describedby={errorField === "interval" ? "schedule-form-error" : undefined} value={draft.intervalMinutes} onChange={(event) => updateDraft("intervalMinutes", event.target.value)} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary">
                     <option value="5"><UiLiteral text={"每 5 分钟"} /></option>
                     <option value="15"><UiLiteral text={"每 15 分钟"} /></option>
                     <option value="30"><UiLiteral text={"每 30 分钟"} /></option>
                     <option value="60"><UiLiteral text={"每 1 小时"} /></option>
                     <option value="240"><UiLiteral text={"每 4 小时"} /></option>
                   </select>
+                  {fieldError("interval")}
                 </label>
               )}
               <div className="rounded-[10px] border border-border bg-background px-3 py-2.5">
@@ -844,6 +891,7 @@ export default function ScheduledTasksPage() {
               </label>
             ) : null}
 
+            {fieldError("submit")}
             <div className="mt-5 flex flex-col gap-3 border-t border-border/70 pt-5 sm:flex-row sm:items-center sm:justify-between">
               <p className="text-xs leading-5 text-muted-text"><UiLiteral text={"拟定节奏："} />{getScheduleSummary(draft, uiLiteral)}</p>
               <button type="button" disabled={mutating || loadingPlans} onClick={() => void savePlan()} className="btn-primary inline-flex shrink-0 items-center justify-center gap-2">

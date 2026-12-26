@@ -32,11 +32,15 @@ logger = logging.getLogger(__name__)
 _XCALS_AVAILABLE = False
 try:
     import exchange_calendars as xcals
+    from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
     _XCALS_AVAILABLE = True
 except ImportError:
+    xcals = None
+    XSHGExchangeCalendar = None
     logger.warning(
-        "exchange-calendars not installed; trading day check disabled. "
-        "Run: pip install exchange-calendars"
+        "Exchange calendar unavailable. Equity backtests require a trading calendar. "
+        "Install in the server environment with python -m pip install 'exchange-calendars>=4.13.0' "
+        "and restart the server."
     )
 
 # Market -> exchange code (exchange-calendars)
@@ -83,10 +87,13 @@ def get_exchange_calendar(exchange: str):
     Leave upstream calendars unchanged except for the missing 2027 XSHG
     year. Do not guess subsequent years or alter the upstream global registry.
     """
+    if not _XCALS_AVAILABLE or xcals is None:
+        raise ValueError(
+            "交易日历未安装，无法核对交易日。请在运行服务的 Python 环境安装 "
+            "exchange-calendars>=4.13.0 并重启服务后重试。"
+        )
     calendar = xcals.get_calendar(exchange)
-    if exchange == "XSHG":
-        from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
-
+    if exchange == "XSHG" and XSHGExchangeCalendar is not None:
         if (
             isinstance(calendar, XSHGExchangeCalendar)
             and calendar.bound_max().year == 2026

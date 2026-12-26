@@ -109,8 +109,8 @@ def _latest_reports(session, task_ids):
 
 def subscriptions(session, market):
     """Fetch cards, latest executions, published results and schedules in four queries."""
-    query = select(Subscription, Task).outerjoin(Task, Task.id == Subscription.task_id)
-    task_ids = select(Subscription.task_id)
+    query = select(Subscription, Task).join(Task, Task.id == Subscription.task_id).where(Task.archived_at.is_(None))
+    task_ids = query.with_only_columns(Subscription.task_id)
     if market:
         query = query.where(Subscription.market == market)
         task_ids = task_ids.where(Subscription.market == market)

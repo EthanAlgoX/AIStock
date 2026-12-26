@@ -102,6 +102,10 @@ describe('business ledger request states', () => {
       .mockReturnValueOnce(pageTwo.promise);
     mount(<HoldingsLedgerPage />);
     await screen.findByText('AAPL');
+    const price = screen.getByRole('cell', { name: '100 USD' });
+    expect(price.querySelector('[aria-hidden="true"]')).toHaveTextContent('Price');
+    expect(price.closest('tr')).toHaveClass('max-sm:grid-cols-2');
+    expect(screen.getAllByRole('columnheader')).toHaveLength(6);
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(api.listTrades).toHaveBeenLastCalledWith({ page: 2, pageSize: 20 }));
     expect(screen.getByRole('status')).toHaveTextContent('Loading');

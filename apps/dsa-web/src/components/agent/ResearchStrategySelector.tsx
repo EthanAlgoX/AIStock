@@ -1,9 +1,9 @@
 import { useUiLanguage } from "../../contexts/UiLanguageContext";
 import type { WorkspaceSkill } from "../../api/workspace";
-import type { StrategySummary } from "../../api/strategyWorkspace";
+import type { ResearchStrategyOption } from "../../api/researchStrategies";
 import ChoiceList from "../common/ChoiceList";
 
-export type ResearchStrategyOption = StrategySummary & { market: string; fixedSkillIds: string[] };
+export type { ResearchStrategyOption };
 
 export function StrategySkillPicker({ skills, selectedIds, onToggle, loading, error }: {
   skills: WorkspaceSkill[];

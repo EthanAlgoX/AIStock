@@ -1642,6 +1642,9 @@ class WorkspaceMarketSubscriptionRecord(Base):
     task_id = Column(String(64), ForeignKey('workspace_tasks.id'), nullable=False, index=True)
     market = Column(String(16), nullable=False, index=True)
     title = Column(String(160), nullable=False)
+    # Only subscriptions created alongside schedules expire with the last
+    # schedule. Old rows have unknown ownership and must remain independent.
+    schedule_managed = Column(Boolean, nullable=False, default=False, server_default='0')
     enabled = Column(Boolean, nullable=False, default=True, index=True)
     position = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utc_naive_now, nullable=False, index=True)
@@ -2633,6 +2636,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             },
             'simulation_portfolio_definitions': {'deleted_at': 'DATETIME'},
             'workspace_schedules': {'interval_days': 'INTEGER NOT NULL DEFAULT 1'},
+            'workspace_market_subscriptions': {'schedule_managed': 'BOOLEAN NOT NULL DEFAULT 0'},
             'workspace_experts': {'avatar': 'TEXT'},
             'simulation_strategies': {
                 'lifecycle_status': "VARCHAR(32) NOT NULL DEFAULT 'draft'",

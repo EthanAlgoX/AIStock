@@ -1919,7 +1919,16 @@ class StrategyDefinitionService:
         product_role = "kernel" if is_built_in or config.get("productRole") == "kernel" else "configured"
         package = config.get("strategyPackage") if isinstance(config.get("strategyPackage"), dict) else None
         backtest_readiness = self._backtest_readiness(representative, product_role)
-        return {"id": row.id, "name": row.name, "description": row.description, "lifecycleStatus": row.lifecycle_status, "revision": row.revision, "activeDraftVersionId": row.active_draft_version_id, "currentPublishedVersionId": row.current_published_version_id, "currentPublishedVersionNumber": current.version_number if current else None, "currentStrategyPurpose": purpose, "currentOutputContract": output_contract, "currentObjective": representative.objective if representative else None, "productRole": product_role, "kernelVersionId": representative.id if product_role == "kernel" and representative else self._integer(config.get("kernelSourceVersionId")), "kernelRuntime": package.get("runtime") if package else None, "kernelEntrypoint": package.get("entrypoint") if package else None, "kernelExecutionStatus": package.get("executionStatus") if package else None, "kernelDataRequirements": package.get("dataRequirements") if package else [], "backtestReadiness": backtest_readiness, "isBuiltIn": is_built_in, "sourceSystem": "daily_stock_analysis" if is_built_in else "user", "createdAt": self._iso(row.created_at), "updatedAt": self._iso(row.updated_at), "archivedAt": self._iso(row.archived_at)}
+        # Project the published picker fields while the version is already loaded.
+        # Avoid fetching a complete workflow for every option in a task form.
+        decision = self._load(current.decision_policy_json) if current else {}
+        parameters = decision.get("packageParameters") if isinstance(decision, dict) else None
+        skills = parameters.get("skills") if isinstance(parameters, dict) else None
+        picker = {
+            "currentScreeningMarket": self._screening_policy(current)["market"] if current else None,
+            "currentFixedSkillIds": [s for s in skills if isinstance(s, str)] if isinstance(skills, list) else [],
+        }
+        return {**picker, "id": row.id, "name": row.name, "description": row.description, "lifecycleStatus": row.lifecycle_status, "revision": row.revision, "activeDraftVersionId": row.active_draft_version_id, "currentPublishedVersionId": row.current_published_version_id, "currentPublishedVersionNumber": current.version_number if current else None, "currentStrategyPurpose": purpose, "currentOutputContract": output_contract, "currentObjective": representative.objective if representative else None, "productRole": product_role, "kernelVersionId": representative.id if product_role == "kernel" and representative else self._integer(config.get("kernelSourceVersionId")), "kernelRuntime": package.get("runtime") if package else None, "kernelEntrypoint": package.get("entrypoint") if package else None, "kernelExecutionStatus": package.get("executionStatus") if package else None, "kernelDataRequirements": package.get("dataRequirements") if package else [], "backtestReadiness": backtest_readiness, "isBuiltIn": is_built_in, "sourceSystem": "daily_stock_analysis" if is_built_in else "user", "createdAt": self._iso(row.created_at), "updatedAt": self._iso(row.updated_at), "archivedAt": self._iso(row.archived_at)}
 
     def _backtest_readiness(self, version, product_role: str) -> dict[str, Any]:
         if version is None:

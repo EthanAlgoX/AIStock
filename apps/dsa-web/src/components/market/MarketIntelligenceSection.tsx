@@ -429,7 +429,22 @@ const RUN_STATUS_LABEL: Record<string, string> = {
   cancelled: '已取消',
 };
 
-const AnalysisSubscriptions = ({ subscriptions }: { subscriptions: MarketSubscription[] }) => {
+function inactivePlanLabel(subscription: MarketSubscription) {
+  if (!subscription.schedules.length) return "仅手动运行";
+  return subscription.schedules.some(plan => plan.enabled) ? null : "计划已暂停";
+}
+
+function repeatedNames(names: string[]) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) repeated.add(name);
+    seen.add(name);
+  }
+  return repeated;
+}
+
+const AnalysisSubscriptions = ({ subscriptions, onManage }: { subscriptions: MarketSubscription[]; onManage: () => void }) => {
   const { translate: tx, language } = useUiLanguage();
   const formatDateTime = (value?: string | null, includeYear = false) => formatDateTimeForLanguage(language, value, includeYear);
   const visible = subscriptions.filter((item) => item.enabled);
@@ -440,7 +455,10 @@ const AnalysisSubscriptions = ({ subscriptions }: { subscriptions: MarketSubscri
           <h2 id="market-subscriptions-title" className="text-sm font-semibold text-foreground">{tx("分析订阅")}</h2>
           <p className="mt-1 text-xs leading-5 text-muted-text">{tx("这里只显示任务摘要；完整内容保存在对应 Run 和 Artifact 中。")}</p>
         </div>
-        <Link to="/schedules" className="text-xs font-medium text-primary hover:underline">{tx("管理定时任务")}</Link>
+        <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-primary">
+          <button type="button" className="min-h-10 hover:underline" aria-controls="market-dashboard-editor" onClick={onManage}>{tx("管理订阅")}</button>
+          <Link to="/schedules" className="hover:underline">{tx("管理定时任务")}</Link>
+        </div>
       </div>
       {visible.length ? (
         <div className="mt-5 divide-y divide-border border-y border-border">
@@ -451,6 +469,8 @@ const AnalysisSubscriptions = ({ subscriptions }: { subscriptions: MarketSubscri
             const latestRun = subscription.latestRun;
             const running = latestRun?.status === 'queued' || latestRun?.status === 'running';
             const failed = latestRun?.status === 'failed';
+            const inactive = inactivePlanLabel(subscription);
+            const outcome = RUN_STATUS_LABEL[latestRun?.status || ''] || (artifact ? "已有成果" : null);
             const stock = String(subscription.task?.subject?.stockName || subscription.task?.subject?.stock || '');
             return (
               <article key={subscription.id} className="py-4">
@@ -459,9 +479,10 @@ const AnalysisSubscriptions = ({ subscriptions }: { subscriptions: MarketSubscri
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="text-sm font-semibold text-foreground">{subscription.title}</p>
                       {stock ? <span className="text-[11px] text-muted-text">{stock}</span> : null}
-                      <span className={cn('text-[11px] font-medium', running && 'text-warning', failed && 'text-danger', !running && !failed && 'text-success')}>
-                        {tx(RUN_STATUS_LABEL[latestRun?.status || ''] || (artifact ? "已有成果" : "等待首次运行"))}
+                      <span className={cn('text-[11px] font-medium text-muted-text', running && 'text-warning', failed && 'text-danger', latestRun?.status === 'completed' && 'text-success')}>
+                        {tx(outcome || inactive || "等待首次运行")}
                       </span>
+                      {outcome && inactive && <span className="text-[11px] text-muted-text">{tx(inactive)}</span>}
                     </div>
                     <p className="mt-2 max-w-[75ch] text-sm leading-6 text-secondary-text">
                       {artifact ? summary?.text?.trim() || tx("已有成果，暂无文字摘要。请查看完整成果。")
@@ -944,12 +965,18 @@ export const MarketIntelligenceSection = () => {
     });
   }, [layout.newsKeywords, layout.newsSourceIds, newsItems]);
   const subscribedTaskIds = new Set(subscriptions.map((item) => item.taskId));
-  const availableSubscriptionTasks = availableTasks.filter((task) => (
+  const marketTasks = availableTasks.filter((task) => (
     task.enabled
     && ['research', 'screening', 'market_analysis', 'industry_analysis'].includes(task.kind)
     && task.market === toWorkspaceMarket(market)
-    && !subscribedTaskIds.has(task.id)
   ));
+  const availableSubscriptionTasks = marketTasks.filter(task => !subscribedTaskIds.has(task.id));
+  // A task survives schedule deletion. Keep same-name tasks distinguishable
+  // even after one of them moves from the picker to the subscription list.
+  const duplicateTasks = repeatedNames(marketTasks.map(task => task.name));
+  const duplicateTitles = repeatedNames(subscriptions.map(item => item.title));
+  const taskIdentity = (id: string, createdAt: string) =>
+    `#${id.slice(0, 8)} · ${tx('创建时间')} ${formatDateTime(createdAt, true)}`;
   const subscriptionKindLabel = (kind?: WorkspaceTask['kind']) => (
     kind === 'research' ? '个股分析'
       : kind === 'screening' ? '选股'
@@ -971,6 +998,15 @@ export const MarketIntelligenceSection = () => {
   const closeLayoutEditor = () => {
     editLayoutButtonRef.current?.focus();
     setEditingLayout(false);
+  };
+  const manageSubscriptions = () => {
+    if (!editingLayout) beginEditingLayout();
+    setEditorTab('analysis');
+    window.requestAnimationFrame(() => {
+      const editor = document.getElementById('market-dashboard-editor');
+      editor?.focus({ preventScroll: true });
+      editor?.scrollIntoView?.({ block: 'start' });
+    });
   };
   const applyLayout = async () => {
     if (!layoutDraft.widgetIds.length) return;
@@ -1137,7 +1173,7 @@ export const MarketIntelligenceSection = () => {
       ) : null}
 
       {editingLayout ? (
-        <section id="market-dashboard-editor" className="border-x border-b border-border bg-card" aria-labelledby="market-dashboard-editor-title">
+        <section id="market-dashboard-editor" tabIndex={-1} className="scroll-mt-32 border-x border-b border-border bg-card" aria-labelledby="market-dashboard-editor-title">
           <div className="flex flex-col gap-3 border-b border-border px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-7">
             <div>
               <h2 id="market-dashboard-editor-title" className="text-sm font-semibold text-foreground">{tx("编辑")}{" "}{tx(marketLabel)} {" "}{tx("市场看板")}</h2>
@@ -1187,7 +1223,12 @@ export const MarketIntelligenceSection = () => {
                 <label className="text-xs font-semibold text-foreground">
                   {tx("添加已有 Agent 任务")}<select value={selectedTaskId} onChange={(event) => setSelectedTaskId(event.target.value)} className="mt-2 h-10 w-full rounded-[9px] border border-border bg-background px-3 text-sm font-normal text-foreground outline-none focus:border-primary">
                     <option value="">{availableSubscriptionTasks.length ? tx("选择个股分析或选股任务") : tx("当前市场没有可添加的任务")}</option>
-                    {availableSubscriptionTasks.map((task) => <option key={task.id} value={task.id}>{task.name} · {subscriptionKindLabel(task.kind)}</option>)}
+                    {availableSubscriptionTasks.map(task => (
+                      <option key={task.id} value={task.id}>
+                        {task.name} · {tx(subscriptionKindLabel(task.kind))}
+                        {duplicateTasks.has(task.name) && ` · ${taskIdentity(task.id, task.createdAt)}`}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <button type="button" disabled={!selectedTaskId || dashboardSaving} onClick={() => void addTaskSubscription()} className="btn-secondary h-10 disabled:cursor-not-allowed disabled:opacity-55">{tx("添加订阅")}</button>
@@ -1236,15 +1277,24 @@ export const MarketIntelligenceSection = () => {
                 ) : null}
               </div>
               <div className="mt-5 divide-y divide-border border-y border-border">
-                {subscriptions.length ? subscriptions.map((subscription) => (
-                  <div key={subscription.id} className="flex items-center justify-between gap-4 py-3.5">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-foreground">{subscription.title}</p>
-                      <p className="mt-1 text-xs text-muted-text">{subscriptionKindLabel(subscription.task?.kind)} · {subscription.schedules.length ? tx("{0} 个运行计划", String(subscription.schedules.length)) : tx("仅手动运行")} · {subscription.latestArtifact ? tx("已有成果") : tx("等待成果")}</p>
+                {subscriptions.length ? subscriptions.map((subscription) => {
+                  const identity = duplicateTitles.has(subscription.title) || duplicateTasks.has(subscription.task?.name ?? '')
+                    ? taskIdentity(subscription.taskId || subscription.id, subscription.task?.createdAt || subscription.createdAt)
+                    : '';
+                  return (
+                    <div key={subscription.id} className="flex items-center justify-between gap-4 py-3.5">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-foreground">{subscription.title}</p>
+                        {identity && <p className="mt-1 text-xs text-muted-text">{identity}</p>}
+                        <p className="mt-1 text-xs text-muted-text">
+                          {tx(subscriptionKindLabel(subscription.task?.kind))} · {tx(inactivePlanLabel(subscription) || "{0} 个运行计划", String(subscription.schedules.length))}
+                          {subscription.latestArtifact && <> · {tx("已有成果")}</>}
+                        </p>
+                      </div>
+                      <button type="button" disabled={dashboardSaving} onClick={() => void removeTaskSubscription(subscription.id)} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] text-muted-text hover:bg-danger/10 hover:text-danger disabled:opacity-50" aria-label={tx("移除订阅 {0}", identity ? `${subscription.title} · ${identity}` : subscription.title)}><Trash2 className="h-4 w-4" /></button>
                     </div>
-                    <button type="button" disabled={dashboardSaving} onClick={() => void removeTaskSubscription(subscription.id)} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] text-muted-text hover:bg-danger/10 hover:text-danger disabled:opacity-50" aria-label={tx("移除订阅 {0}", String(subscription.title))}><Trash2 className="h-4 w-4" /></button>
-                  </div>
-                )) : <p className="py-6 text-center text-sm text-muted-text">{tx("尚未订阅任何分析任务。")}</p>}
+                  );
+                }) : <p className="py-6 text-center text-sm text-muted-text">{tx("尚未订阅任何分析任务。")}</p>}
               </div>
             </div>
           ) : null}
@@ -1364,7 +1414,7 @@ export const MarketIntelligenceSection = () => {
           ) : null}
         </div>
 
-        {visibleWidgets.has('subscriptions') ? <AnalysisSubscriptions subscriptions={subscriptions} /> : null}
+        {visibleWidgets.has('subscriptions') ? <AnalysisSubscriptions subscriptions={subscriptions} onManage={manageSubscriptions} /> : null}
 
         <details className="min-w-0 px-5 py-6 sm:px-7" aria-label={tx("市场雷达数据状态")}>
           <summary className="cursor-pointer text-sm font-medium text-secondary-text">{tx("数据来源与同步状态 · 展开查看")}</summary>

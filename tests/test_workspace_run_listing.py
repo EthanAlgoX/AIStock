@@ -11,6 +11,26 @@ from tests.test_workspace_dashboard import count_selects
 from tests.test_workspace_service import workspace  # noqa: F401
 
 
+def test_stock_filter_includes_failed_portfolio_runs_without_matching_substrings(workspace):
+    run = begin(workspace, "trading", "示例 000002", "CN",
+                {"symbols": ["000001", "600519", "600519"]}, {}, trigger="manual")
+    workspace._finish_run(run, "failed", error_message="missing data")
+    for code in ("600519", "sh600519", "600519.SH", "000001"):
+        page = history(workspace, stock=code, status="failed")
+        assert page["total"] == 1
+        assert page["items"][0]["id"] == run
+    for code in ("60051", "000002"):
+        assert history(workspace, stock=code)["total"] == 0
+    resolved = begin(workspace, "trading", "动态持仓", "CN",
+                     {"universeMode": "portfolio", "resolvedUniverse": {"symbols": ["600519"]}},
+                     {}, trigger="manual")
+    workspace._finish_run(resolved, "failed", error_message="missing data")
+    page = history(workspace, stock="sh600519", status="failed")
+    assert page["total"] == 2
+    assert {item["id"] for item in page["items"]} == {run, resolved}
+    assert history(workspace, stock="60051")["total"] == 0
+
+
 def make_pair(workspace):
     subject = {"stock": "600519"}
     source = begin(workspace, "research", "caller", "CN", subject, {}, trigger="manual")

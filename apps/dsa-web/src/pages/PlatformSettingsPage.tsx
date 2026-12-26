@@ -80,6 +80,7 @@ const PlatformSettingsPage: React.FC = () => {
   const { localize } = useUiLanguage();
   const { passwordChangeable } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
+  const openChannels = searchParams.get('setup') === 'channels';
   const requestedTab = searchParams.get('tab');
   const activeTab: PlatformSettingsTab = TAB_ITEMS.some(item => item.id === requestedTab)
     ? requestedTab as PlatformSettingsTab : 'model';
@@ -87,6 +88,7 @@ const PlatformSettingsPage: React.FC = () => {
   const selectTab = (tab: PlatformSettingsTab) => setSearchParams(current => {
     const next = new URLSearchParams(current);
     next.set('tab', tab);
+    next.delete('setup');
     return next;
   });
   const [notificationChannel, setNotificationChannel] = useState<NotificationChannelChoice>('feishu');
@@ -114,7 +116,21 @@ const PlatformSettingsPage: React.FC = () => {
     refreshAfterExternalSave,
   } = useSystemConfig();
 
+  useEffect(() => {
+    if (!openChannels || activeTab !== 'model' || isLoading || loadError) return;
+    const target = document.getElementById('setup-channels');
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: 'start' });
+  }, [openChannels, activeTab, isLoading, loadError, configVersion]);
+
   const modelItems = itemsByCategory.ai_model ?? [];
+  const runtimeStatus = (
+    <GenerationBackendStatusPanel
+      items={modelItems.map((item) => ({ key: item.key, value: item.value }))}
+      maskToken={maskToken}
+      disabled={isSaving}
+    />
+  );
   const jevItems = modelItems.filter((item) => item.key.startsWith("TYPESAFE_"));
   const jevChanges = getChangedItems().filter((item) => item.key.startsWith("TYPESAFE_"));
   const notificationItems = useMemo(() => itemsByCategory.notification ?? [], [itemsByCategory.notification]);
@@ -263,11 +279,18 @@ const PlatformSettingsPage: React.FC = () => {
                   <Button variant="primary" disabled={isSaving || jevChanges.length === 0}
                     onClick={() => { void save(jevChanges); }}>{uiLiteral("保存 JEV 配置")}</Button>
                 </section>}
-                <GenerationBackendStatusPanel
-                  items={modelItems.map((item) => ({ key: item.key, value: item.value }))}
-                  maskToken={maskToken}
-                  disabled={isSaving}
-                />
+                {!openChannels && runtimeStatus}
+                {openChannels && (
+                  <section id="setup-channels" tabIndex={-1} className="mb-4 scroll-mt-32 space-y-2 border-b border-border pb-4 outline-none">
+                    <h3 className="font-semibold">{uiLiteral('配置模型')}</h3>
+                    <p className="text-sm leading-6 text-secondary-text">
+                      {uiLiteral('选择服务商，填写连接信息并选择模型。测试连接可能产生费用。保存后返回投研助理检查配置。')}
+                    </p>
+                    <Link to="/overview" className="inline-flex min-h-11 items-center text-sm font-medium text-primary hover:underline">
+                      {uiLiteral('返回投研助理')}
+                    </Link>
+                  </section>
+                )}
                 <LLMChannelEditor
                   items={modelItems}
                   configVersion={configVersion}
@@ -278,6 +301,7 @@ const PlatformSettingsPage: React.FC = () => {
                   }}
                   disabled={isSaving}
                 />
+                {openChannels && runtimeStatus}
               </SettingsSectionCard>
             ) : (
               <>

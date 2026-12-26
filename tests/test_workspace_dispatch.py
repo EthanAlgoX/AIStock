@@ -6,8 +6,9 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
+from src.services.portfolio_research_service import PortfolioResearchService
 from src.services.workspace_service import WorkspaceError
-from src.storage import WorkspaceRunRecord, WorkspaceScheduleRecord
+from src.storage import WorkspaceRunRecord, WorkspaceScheduleDispatchRecord, WorkspaceScheduleRecord
 from tests import test_workspace_service as fixtures
 
 workspace = fixtures.workspace
@@ -80,6 +81,82 @@ def test_pause_before_busy_retry_skips_without_launch(workspace, daily):
         workspace.run_due_schedules(NOW + timedelta(minutes=1))
         assert create.call_count == 1
     assert workspace.list_schedules()[0]["lastDispatch"]["status"] == "skipped"
+
+
+def test_refollowing_one_symbol_only_exposes_the_replacement_plan(workspace):
+    research = PortfolioResearchService(workspace)
+    research.create_watch("600519", "cn")
+    previous = research.configure_watch("600519", {"dailyEnabled": True})
+    research.remove_watch("600519")
+    assert workspace.list_schedules() == []
+    with workspace.db.session_scope() as session:
+        # Some legacy clients could enable a schedule after removing the watch.
+        session.get(WorkspaceScheduleRecord, previous["schedule"]["id"]).enabled = True
+    research.create_watch("600519", "cn")
+    current = research.configure_watch("600519", {"dailyEnabled": True, "intervalDays": 3})
+    assert previous["task"]["id"] != current["task"]["id"]
+    assert current["schedule"]["intervalDays"] == 3
+    assert [item["id"] for item in workspace.list_schedules()] == [current["schedule"]["id"]]
+
+
+def test_archived_plan_cannot_reappear_or_dispatch(workspace, daily):
+    workspace.create_market_subscription({"taskId": daily["taskId"]})
+    workspace.archive_task(daily["taskId"])
+    assert workspace.list_schedules() == []
+    assert workspace.list_market_subscriptions() == []
+    with pytest.raises(WorkspaceError) as missing:
+        workspace.update_schedule(daily["id"], {"enabled": True})
+    assert missing.value.status_code == 404
+
+    # Simulate a watch removed and then re-enabled by an older client.
+    with workspace.db.session_scope() as session:
+        session.get(WorkspaceScheduleRecord, daily["id"]).enabled = True
+    with patch.object(workspace, "create_run") as launch:
+        assert workspace.run_due_schedules(NOW) == []
+        launch.assert_not_called()
+    workspace.reconcile_interrupted_runs()
+    with workspace.db.get_session() as session:
+        assert not session.get(WorkspaceScheduleRecord, daily["id"]).enabled
+        assert session.scalar(select(WorkspaceScheduleDispatchRecord)) is None
+
+    replacement = workspace.create_task(fixtures._task_payload())
+    saved = workspace.create_schedule({**daily, "taskId": replacement["id"]})
+    assert workspace.list_schedules() == [saved]
+
+
+def test_archived_schedule_cannot_retry_even_if_legacy_flag_is_on(workspace, daily):
+    with patch.object(workspace, "create_run", side_effect=WorkspaceError("workspace_busy", "busy", 429)) as launch:
+        workspace.run_due_schedules(NOW)
+        workspace.archive_task(daily["taskId"])
+        with workspace.db.session_scope() as session:
+            session.get(WorkspaceScheduleRecord, daily["id"]).enabled = True
+        workspace.run_due_schedules(NOW + timedelta(minutes=1))
+        assert launch.call_count == 1
+    with workspace.db.get_session() as session:
+        assert session.scalar(select(WorkspaceScheduleDispatchRecord)).status == "skipped"
+
+
+@pytest.mark.parametrize("change", ["pause", "archive", "delete"])
+def test_schedule_revoked_during_preflight_does_not_commit_a_run(workspace, daily, change):
+    original = workspace._capability_snapshot
+
+    def revoke(capabilities):
+        if change == "pause":
+            workspace.update_schedule(daily["id"], {"enabled": False})
+        elif change == "archive":
+            workspace.archive_task(daily["taskId"])
+        else:
+            workspace.delete_schedule(daily["id"])
+        return original(capabilities)
+
+    with patch.object(workspace, "_capability_snapshot", side_effect=revoke), \
+            patch("src.services.workspace_service._WORKERS") as workers:
+        assert workspace.run_due_schedules(NOW) == []
+        workers.submit.assert_not_called()
+    with workspace.db.get_session() as session:
+        assert session.scalar(select(WorkspaceRunRecord)) is None
+        dispatch = session.scalar(select(WorkspaceScheduleDispatchRecord))
+        assert dispatch.status == "skipped" and dispatch.run_id is None
 
 
 def test_non_busy_failure_is_visible_without_retry(workspace, daily):

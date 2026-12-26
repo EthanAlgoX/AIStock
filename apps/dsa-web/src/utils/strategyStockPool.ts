@@ -57,7 +57,10 @@ export function resolveStrategyPool(input: string, index: StockIndexItem[]) {
     const candidates = [
       ...new Map(choices.map((s) => [s.canonicalCode, s])).values(),
     ];
-    const matched = candidates.length === 1 ? candidates[0] : undefined;
+    // A short number can have just one fuzzy match. Keep it as a suggestion until
+    // the user selects it, while allowing exact catalog codes and aliases.
+    const invalidCode = !exact.length && /^\d+$/.test(query) && !poolCode(query);
+    const matched = !invalidCode && candidates.length === 1 ? candidates[0] : undefined;
     // Do not reinterpret an ambiguous name/pinyin as a US ticker.
     const stock = matched
       ? poolCode(matched.canonicalCode)
@@ -66,6 +69,7 @@ export function resolveStrategyPool(input: string, index: StockIndexItem[]) {
         : null;
     return {
       query,
+      invalidCode,
       stock: stock ? { ...stock, name: matched?.nameZh || stock.name } : null,
       candidates,
     };

@@ -71,6 +71,26 @@ describe('holdings research desk', () => {
     expect(screen.getByRole('heading', { name: 'Apple Inc.' })).toBeVisible();
     expect(api.run).not.toHaveBeenCalled();
   });
+  it('offers crypto in both market filters and narrows each list independently', async () => {
+    const crypto = { ...data.items[0], stockName: 'Bitcoin', position: {
+      ...data.items[0].position, symbol: 'BTCUSDT', market: 'crypto', currency: 'USDT',
+    } };
+    const watch = { taskId: 'watch', supported: true, schedule: null, run: null, brief: null };
+    api.dashboard.mockResolvedValue({ ...data, items: [...data.items, crypto], watches: [
+      { ...watch, symbol: 'AAPL', market: 'us', stockName: 'Apple' },
+      { ...watch, symbol: 'ETHUSDT', market: 'crypto', stockName: 'Ethereum' },
+    ] });
+    mount();
+    await screen.findByText('Bitcoin');
+    fireEvent.change(screen.getByLabelText('Filter holdings'), { target: { value: 'crypto' } });
+    expect(screen.getByText('Bitcoin')).toBeVisible();
+    expect(screen.queryByText('Apple Inc.')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Watch stock briefs 2' }));
+    expect(screen.getByText('Apple')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Filter watch stocks'), { target: { value: 'crypto' } });
+    expect(screen.getByText('Ethereum')).toBeVisible();
+    expect(screen.queryByText('Apple')).not.toBeInTheDocument();
+  });
   it('polls promptly while only a watch stock is running', async () => {
     vi.useFakeTimers();
     try {
