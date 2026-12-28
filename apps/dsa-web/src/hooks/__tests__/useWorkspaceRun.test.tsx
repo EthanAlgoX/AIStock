@@ -1,10 +1,11 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { rememberedReceipt, UnconfirmedRun } from "../../utils/runReceipt";
 import { useWorkspaceRun } from "../useWorkspaceRun";
 import { useWorkspaceRunStore } from "../../stores/workspaceRunStore";
 import { workspaceRunFixture, workspaceTaskFixture } from "../../testWorkspaceFixtures";
 
-const api = vi.hoisted(() => ({ listRuns: vi.fn(), getRun: vi.fn(), cancelRun: vi.fn() }));
+const api = vi.hoisted(() => ({ getRunReceipt: vi.fn(), listRuns: vi.fn(), getRun: vi.fn(), cancelRun: vi.fn() }));
 vi.mock("../../api/workspace", () => ({ workspaceApi: api }));
 const settle = async () => { await act(async () => {}); };
 
@@ -147,6 +148,24 @@ describe("durable workspace runs", () => {
     expect(view.result.current.busy).toBe(true);
     expect(view.result.current.runError).toBe("");
     expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the exact command across reload without showing another device's latest run", async () => {
+    const key = "pending-mobile-123456";
+    const store = useWorkspaceRunStore;
+    await store.getState().refresh("research");
+    const phone = workspaceRunFixture(workspaceTaskFixture({ kind: "research" }), { id: "phone", status: "running" });
+    api.listRuns.mockResolvedValue([{ ...phone, id: "desktop" }]);
+    api.getRunReceipt.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(phone);
+    await store.getState().start("research", async () => { throw new UnconfirmedRun(key); }, "提交未确认");
+    expect(rememberedReceipt("research")).toBe(key);
+    expect(store.getState().runs.research?.restoring).toBe(true);
+    store.setState({ runs: {} });
+    await store.getState().refresh("research");
+    expect(store.getState().runs.research?.run?.id).toBe("phone");
+    expect(api.listRuns).toHaveBeenCalledTimes(1);
+    expect(api.getRunReceipt).toHaveBeenCalledWith(key);
+    expect(rememberedReceipt("research")).toBeUndefined();
   });
 
   it("re-reads the ledger when a previously cached run no longer exists", async () => {

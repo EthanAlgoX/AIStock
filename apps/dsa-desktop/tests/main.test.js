@@ -14,6 +14,7 @@ function loadMainModule(t, options = {}) {
   const ipcMainHandlers = new Map();
   const fakeApp = {
     isPackaged: false,
+    requestSingleInstanceLock: () => true,
     getVersion: () => '3.12.0',
     getPath: () => '/tmp/dsa-user-data',
     whenReady: () => ({ then: () => undefined }),
@@ -38,6 +39,7 @@ function loadMainModule(t, options = {}) {
       isDestroyed: () => false,
       getAllWindows: () => [],
       setBackgroundColor: () => undefined,
+      on: () => undefined,
       once: () => undefined,
       webContents: {
         on: () => undefined,
@@ -625,7 +627,7 @@ test('startBackend passes WEBUI_HOST from env file to backend args and env', (t)
   });
   t.after(() => mainModule.__setBackendProcessForTest(null));
 
-  mainModule.startBackend({
+  const launch = mainModule.startBackend({
     port: 8123,
     envFile: envPath,
     dbPath: path.join(tmpDir, 'stock_analysis.db'),
@@ -641,6 +643,9 @@ test('startBackend passes WEBUI_HOST from env file to backend args and env', (t)
     '8123',
   ]);
   assert.equal(spawned[0].options.env.WEBUI_HOST, '0.0.0.0');
+  assert.match(launch.healthId, /^[0-9a-f]{32}$/);
+  assert.equal(spawned[0].options.env.DSA_DESKTOP_HEALTH_ID, launch.healthId);
+  assert.ok(!launch.command.includes(launch.healthId));
 });
 
 test('extendMacDesktopBackendPath preserves existing order and avoids duplicates', (t) => {
@@ -810,6 +815,9 @@ test('builder-cleaned runtime metadata and the Windows updater feed share the re
   const { Platform } = require('app-builder-lib');
   const projectDir = path.resolve(__dirname, '..');
   const sourcePackage = JSON.parse(fs.readFileSync(path.join(projectDir, 'package.json'), 'utf8'));
+  for (const file of ['main.js', 'lifecycle.js', 'renderer/**/*']) {
+    assert.ok(sourcePackage.build.files.includes(file));
+  }
   const transform = createTransformer(projectDir, sourcePackage.build, null);
   const packedPackage = JSON.parse(await transform(path.join(projectDir, 'package.json')));
   assert.equal(packedPackage.build, undefined);
@@ -1474,7 +1482,7 @@ test('restorePackagedRuntimeStateFromBackup skips backup when app version did no
   assert.equal(fs.existsSync(manifestPath), false);
 });
 
-test('createWindow startup path does not throw ReferenceError after restore result handling', async (t) => {
+async function checkDesktopStartup(t, wrongService) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-startup-'));
   const appDir = path.join(tempRoot, 'app');
   const userDataDir = path.join(tempRoot, 'userData');
@@ -1484,6 +1492,7 @@ test('createWindow startup path does not throw ReferenceError after restore resu
   const loadedUrls = [];
   let startupError;
   let updateCheckRequested = false;
+  let childHealthId;
   const originalResourcesPathDescriptor = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
   const resourcesPath = path.join(tempRoot, 'resources');
   const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
@@ -1493,6 +1502,7 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     return {
       isDestroyed: () => false,
       setBackgroundColor: () => undefined,
+      on: () => undefined,
       once: () => undefined,
       webContents: {
         on: () => undefined,
@@ -1551,11 +1561,14 @@ test('createWindow startup path does not throw ReferenceError after restore resu
 
   const fakeHttp = {
     get: (_url, onResponse) => {
+      assert.equal(new URL(_url).pathname, '/api/health');
+      assert.ok(!_url.includes(childHealthId));
       const request = new EventEmitter();
       const response = new EventEmitter();
       request.setTimeout = () => undefined;
       request.destroy = () => undefined;
       response.statusCode = 200;
+      response.headers = { 'x-dsa-desktop-health': wrongService ? 'unrelated' : childHealthId };
       response.resume = () => undefined;
       process.nextTick(() => {
         onResponse(response);
@@ -1589,7 +1602,10 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     http: fakeHttp,
     net: fakeNet,
     childProcess: {
-      spawn: () => fakeBackendProcess,
+      spawn: (_command, _args, { env }) => {
+        childHealthId = env.DSA_DESKTOP_HEALTH_ID;
+        return fakeBackendProcess;
+      },
     },
     app: {
       isPackaged: true,
@@ -1621,11 +1637,18 @@ test('createWindow startup path does not throw ReferenceError after restore resu
 
   assert.equal(loadedFiles.length >= 1, true);
   assert.equal(loadedUrls.length >= 1, true);
-  assert.match(
-    loadedUrls[0],
-    /^http:\/\/127\.0\.0\.1:\d+\/\?desktop_version=3\.12\.0&cache_bust=\d+$/
-  );
-  assert.equal(updateCheckRequested, true);
+  if (wrongService) {
+    assert.equal(loadedUrls.length, 1);
+    assert.match(loadedUrls[0], /^file:.*loading\.html\?error=/);
+    assert.match(decodeURIComponent(loadedUrls[0]), /已停止连接/);
+    assert.equal(updateCheckRequested, false);
+  } else {
+    assert.match(
+      loadedUrls[0],
+      /^http:\/\/127\.0\.0\.1:\d+\/\?desktop_version=3\.12\.0&cache_bust=\d+$/
+    );
+    assert.equal(updateCheckRequested, true);
+  }
   assert.equal(startupError, undefined);
   assert.equal(fs.existsSync(backupRoot), false);
   const updateState = await mainModule.__getIpcMainHandler('desktop:get-update-state')();
@@ -1640,7 +1663,12 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     }
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
-});
+}
+
+test('createWindow startup path does not throw ReferenceError after restore result handling',
+  t => checkDesktopStartup(t, false));
+test('an unrelated healthy listener must not become the desktop application',
+  t => checkDesktopStartup(t, true));
 
 test('stopBackend waits for backend process exit', async (t) => {
   const mainModule = loadMainModule(t, { platform: 'linux' });

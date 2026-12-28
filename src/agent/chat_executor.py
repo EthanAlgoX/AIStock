@@ -13,6 +13,20 @@ from src.agent.executor import AgentResult, PreparedAgentChat, prepare_agent_cha
 from src.agent.provider_trace import persist_provider_trace_turns
 
 
+def _verified_codex_receipt(result: AgentResult) -> Optional[dict]:
+    """Persist only the allowlisted observations from the successful turn."""
+    if (not result.success or result.error_code or result.backend != "codex_app_server"
+            or result.account_type != "chatgpt" or result.route != "chatgpt_subscription"
+            or result.isolation_verified is not True or result.model_source not in ("thread", "turn")):
+        return None
+    from src.agent.codex_capabilities import safe_model
+    model = safe_model(result.model)
+    if not model or (result.requested_model and model != result.requested_model):
+        return None
+    return {"requested_model": result.requested_model, "model": model,
+            "model_source": result.model_source, "tool_count": len(result.tool_calls_log)}
+
+
 @dataclass(frozen=True)
 class PreparedAgentChatTurn:
     """A persisted user turn that is ready for backend execution."""
@@ -48,6 +62,7 @@ class AgentChatExecutor:
         self.use_legacy_default_prompt = use_legacy_default_prompt
         self.max_steps = max_steps
         self.timeout_seconds = timeout_seconds
+        self.model: Optional[str] = None
 
     def chat(
         self,
@@ -132,6 +147,7 @@ class AgentChatExecutor:
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
                 capability_manifest=turn.prepared.capability_manifest,
+                model=self.model,
             )
         )
         total_tokens = 0
@@ -151,10 +167,19 @@ class AgentChatExecutor:
             backend=backend_result.backend,
             error_code=backend_result.error_code,
             usage=backend_result.usage,
+            requested_model=self.model,
+            model_source=backend_result.diagnostics.get("model_source"),
+            route=backend_result.diagnostics.get("route"),
+            account_type=backend_result.diagnostics.get("account_type"),
+            isolation_verified=backend_result.diagnostics.get("isolation_verified"),
         )
 
         if result.success:
-            assistant_message_id = conversation_manager.add_message(turn.session_id, "assistant", result.content)
+            receipt = _verified_codex_receipt(result)
+            assistant_message_id = conversation_manager.add_message(
+                turn.session_id, "assistant", result.content, **({"codex_receipt": receipt} if receipt else {}),
+            )
+            result.assistant_message_id = assistant_message_id
             if not self.backend.runtime_owns_loop:
                 persist_provider_trace_turns(
                     session_id=turn.session_id,

@@ -126,6 +126,7 @@ class TestFinnhubFetcherRealtimeQuote(unittest.TestCase):
         quote = self.fetcher.get_realtime_quote('AAPL')
         self.assertIsNotNone(quote)
         self.assertEqual(quote.code, 'AAPL')
+        self.assertEqual(quote.provider_timestamp, "2024-06-12T06:13:20+00:00")
         self.assertAlmostEqual(quote.price, 150.0)
         self.assertAlmostEqual(quote.change_pct, 1.35)
 

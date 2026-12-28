@@ -34,7 +34,7 @@ from typing import Optional, Dict, Any
 import pandas as pd
 
 from .base import BaseFetcher, STANDARD_COLUMNS
-from .realtime_types import UnifiedRealtimeQuote, RealtimeSource, safe_float
+from .realtime_types import UnifiedRealtimeQuote, RealtimeSource, provider_time_iso, safe_float
 from .us_index_mapping import is_us_stock_code, is_us_index_code
 
 logger = logging.getLogger(__name__)
@@ -837,6 +837,7 @@ class LongbridgeFetcher(BaseFetcher):
             code=stock_code,
             name=name,
             source=RealtimeSource.LONGBRIDGE,
+            provider_timestamp=provider_time_iso(getattr(q, "timestamp", None)),
             price=price,
             change_pct=change_pct,
             change_amount=change_amount,

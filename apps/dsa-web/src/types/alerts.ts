@@ -28,6 +28,7 @@ export type AlertTriggerStatus = 'triggered' | 'skipped' | 'degraded' | 'failed'
 export interface AlertRuleParameters {
   direction?: AlertDirection;
   price?: number;
+  triggerMode?: 'level' | 'cross';
   changePct?: number;
   multiplier?: number;
   window?: number;

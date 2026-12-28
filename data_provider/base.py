@@ -1802,13 +1802,17 @@ class DataFetcherManager:
 
         setattr(quote, "provider_timestamp", provider_dt.isoformat())
         fetched_dt = self._parse_realtime_timestamp(fetched_at) or datetime.now(timezone.utc)
-        stale_seconds = max(0, int((fetched_dt - provider_dt).total_seconds()))
+        age = (fetched_dt - provider_dt).total_seconds()
+        stale_seconds = max(0, int(age))
         ttl = realtime_cache_ttl if realtime_cache_ttl is not None else 600
         setattr(quote, "stale_seconds", stale_seconds)
-        setattr(quote, "is_stale", stale_seconds > int(ttl))
+        setattr(quote, "is_stale", age < 0 or age > int(ttl))
         return quote
     
-    def get_realtime_quote(self, stock_code: str, *, log_final_failure: bool = True):
+    def get_realtime_quote(
+        self, stock_code: str, *, log_final_failure: bool = True, prefer_verified: bool = False,
+        accept_quote: Optional[Callable[[Any], bool]] = None,
+    ):
         """
         获取实时行情数据（自动故障切换）
         
@@ -1824,6 +1828,8 @@ class DataFetcherManager:
             stock_code: 股票代码
             log_final_failure: Whether to emit the final "all sources failed"
                 summary log when no realtime quote is available.
+            accept_quote: Extra selection criterion for prefer_verified multi-source
+                requests. Callers must still validate the best-effort fallback.
             
         Returns:
             UnifiedRealtimeQuote 对象，所有数据源都失败则返回 None
@@ -1875,6 +1881,14 @@ class DataFetcherManager:
                 logger.info(f"[实时行情] {market_label} {stock_code} 无可用数据源")
             return None
 
+        def verified(candidate):
+            enriched = self._enrich_realtime_quote(
+                candidate, realtime_cache_ttl=getattr(config, "realtime_cache_ttl", None),
+            )
+            return (enriched is not None and enriched.is_stale is False
+                    and getattr(enriched, "data_quality", None) in (None, "ok")
+                    and (accept_quote is None or accept_quote(enriched)))
+
         if is_us or is_hk:
             prefer_lb = self._longbridge_preferred() and not is_us_index
             if is_us:
@@ -1892,6 +1906,22 @@ class DataFetcherManager:
 
             primary_token = self._realtime_fetcher_token(primary_src, **primary_kw)
             primary_quote = self._try_fetcher_quote(stock_code, primary_src, **primary_kw)
+            if prefer_verified:
+                # Keep the price and its timestamp on the same source. The
+                # alert service reports why an unverified fallback was skipped.
+                if verified(primary_quote):
+                    return primary_quote
+                candidates = [(secondary_src, secondary_kw)]
+                if is_us and not is_us_index:
+                    candidates.append(("FinnhubFetcher", {}))
+                for name, options in candidates:
+                    alternate = self._try_fetcher_quote(stock_code, name, **options)
+                    if verified(alternate):
+                        alternate.fallback_from = primary_token
+                        return alternate
+                    if primary_quote is None:
+                        primary_quote = alternate
+                return primary_quote
             fallback_from = primary_token if primary_quote is None else None
             if primary_quote is not None:
                 logger.info(f"[实时行情] {market_label} {stock_code} 成功获取 (来源: {primary_src})")
@@ -1927,6 +1957,7 @@ class DataFetcherManager:
         # missing fields (volume_ratio, turnover_rate, etc.) from later sources.
         primary_quote = None
         primary_fallback_from: Optional[str] = None
+        unverified = None
         
         for source_index, source in enumerate(source_priority):
             attempt_start = time.time()
@@ -2017,6 +2048,14 @@ class DataFetcherManager:
                         fallback_to=fallback_to if primary_quote is None and self._quote_needs_supplement(quote) else None,
                         record_count=1,
                     )
+                    if prefer_verified:
+                        if verified(quote):
+                            quote.fallback_from = failed_sources[0] if failed_sources else None
+                            return quote
+                        if unverified is None:
+                            unverified = quote
+                        failed_sources.append(source)
+                        continue
                     if primary_quote is None:
                         # First successful source becomes primary
                         primary_quote = quote
@@ -2085,6 +2124,9 @@ class DataFetcherManager:
                 fallback_from=primary_fallback_from,
                 realtime_cache_ttl=getattr(config, "realtime_cache_ttl", None),
             )
+
+        if unverified is not None:
+            return unverified
 
         # 所有数据源都失败，返回 None（降级兜底）
         if log_final_failure:

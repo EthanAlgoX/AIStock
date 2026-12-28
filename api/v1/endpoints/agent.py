@@ -12,11 +12,15 @@ from functools import partial
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from api.deps import get_agent_chat_session_service
+from api.v1.endpoints.agent_reviews import (
+    AutomaticReview, automatic_reviews, check_claude_before_primary, isolate_automatic_turn, reserve_automatic_review,
+    router as reviews_router, validate_automatic_review,
+)
 from api.v1.schemas.system_config import AgentBackendStatusResponse
 from src.config import get_config
 from src.services.agent_chat_session_service import AgentChatSessionService
@@ -32,6 +36,7 @@ def _stream_key(request_id):
 TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "get_realtime_quote":         "获取实时行情",
     "get_daily_history":          "获取历史K线",
+    "get_portfolio_snapshot":     "读取组合快照",
     "get_chip_distribution":      "分析筹码分布",
     "get_analysis_context":       "获取分析上下文",
     "get_stock_info":             "获取股票基本面",
@@ -52,14 +57,17 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+router.include_router(reviews_router)
 
 _ACTIVE_CANCELLABLE_STREAMS: Dict[str, threading.Event] = {}
+_ACTIVE_STREAM_SESSIONS = {}
 _ACTIVE_CANCELLABLE_STREAMS_LOCK = threading.Lock()
 
 class ChatRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     message: str
+    model: Optional[str] = Field(default=None, min_length=1, max_length=96, pattern=r"^[a-z0-9._-]+$")
     session_id: Optional[str] = None
     request_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
     skills: Optional[List[str]] = Field(
@@ -68,6 +76,7 @@ class ChatRequest(BaseModel):
     )
     context: Optional[Dict[str, Any]] = None  # Previous analysis context for data reuse
     capabilities: Optional[Dict[str, Any]] = None
+    automatic_review: Optional[AutomaticReview] = None
 
     @property
     def effective_skills(self) -> Optional[List[str]]:
@@ -154,22 +163,40 @@ async def get_agent_models():
         selected_backend = resolve_agent_backend_id(config)
     except AgentBackendConfigError:
         return AgentModelsResponse(models=[])
-    if selected_backend in {"codex_app_server", "external_runtime"}:
+    if selected_backend == "codex_app_server":
+        snapshot = await asyncio.to_thread(_get_agent_chat_status, config)
+        return AgentModelsResponse(models=[
+            AgentModelDeployment(deployment_id=name, model=name, provider=selected_backend,
+                                 source="codex", is_primary=primary)
+            for name, primary in (snapshot.get("models") or {}).items()
+        ] if snapshot["available"] else [])
+    if selected_backend == "external_runtime":
         return AgentModelsResponse(models=[])
     return AgentModelsResponse(
         models=[AgentModelDeployment(**item) for item in list_agent_model_deployments(config)]
     )
 
 
-@router.get("/status", response_model=AgentBackendStatusResponse)
-async def get_agent_status():
+class AgentChatStatusResponse(AgentBackendStatusResponse):
+    account_type: Optional[str] = None
+    route: Optional[str] = None
+    isolation_verified: Optional[bool] = None
+    model_count: Optional[int] = None
+
+
+@router.get("/status", response_model=AgentChatStatusResponse, response_model_exclude_unset=True)
+async def get_agent_status(refresh: bool = False):
     """Return the current effective Chat backend status for the Chat page."""
-    payload = await asyncio.to_thread(_get_agent_chat_status, get_config())
+    payload = await asyncio.to_thread(_get_agent_chat_status, get_config(), refresh=refresh)
     return _agent_status_response(payload)
 
 
 def _agent_status_response(payload: Dict[str, Any]) -> AgentBackendStatusResponse:
-    return AgentBackendStatusResponse(
+    metadata = {key: payload[key] for key in ("account_type", "route", "isolation_verified", "model_count")
+                if key in payload}
+    response_type = AgentChatStatusResponse if metadata else AgentBackendStatusResponse
+    return response_type(
+        **metadata,
         backend=payload["backend"],
         available=payload["available"],
         experimental=payload["experimental"],
@@ -260,7 +287,7 @@ async def agent_chat(
     """
     config = get_config()
     backend_id = _select_agent_chat_backend(config)
-    if backend_id == "codex_app_server":
+    if backend_id == "codex_app_server" or request.automatic_review is not None or request.model is not None:
         raise HTTPException(
             status_code=400,
             detail={
@@ -374,7 +401,10 @@ async def delete_chat_session(
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """删除指定会话"""
-    count = session_service.delete_session(session_id)
+    with _ACTIVE_CANCELLABLE_STREAMS_LOCK:
+        if _stream_key(session_id) in _ACTIVE_STREAM_SESSIONS.values():
+            raise HTTPException(409, "会话仍在运行，请先停止或等待本轮结束")
+        count = session_service.delete_session(session_id)
     return {"deleted": count}
 
 
@@ -417,19 +447,24 @@ def _build_executor(config, skills: Optional[List[str]] = None, capabilities: Op
     requested_skills = bindings["skillIds"] if capabilities is not None else (skills or [])
     builtin_skills, extra_instructions = service.resolve_skill_selection(requested_skills)
     external_tools = service.resolve_mcp_tool_definitions(bindings["mcpIds"])
+    # An explicit empty Skills selection on a subscription turn must not
+    # inherit a configured strategy or the legacy bull_trend default.
+    no_skills = (getattr(config, "agent_backend", "") == "codex_app_server"
+                 and capabilities is not None and capabilities.get("skillIds") == [])
     return build_agent_chat_executor(
         config,
         skills=builtin_skills or None,
+        frozen_skill_instructions="" if no_skills else None,
         tool_ids=bindings["toolIds"] if capabilities is not None else None,
         extra_skill_instructions=extra_instructions,
         external_tools=external_tools,
     )
 
 
-def _get_agent_chat_status(config) -> Dict[str, Any]:
+def _get_agent_chat_status(config, *, refresh: bool = False) -> Dict[str, Any]:
     from src.services.agent_backend_status_service import AgentBackendStatusService
 
-    return AgentBackendStatusService(config=config).get_status()
+    return AgentBackendStatusService(config=config).chat_snapshot(refresh=refresh)
 
 
 def _select_agent_chat_backend(config) -> str:
@@ -546,6 +581,7 @@ async def agent_research(request: ResearchRequest):
 async def agent_chat_stream(
     request: ChatRequest,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+    http_request: Request = None,
 ):
     """
     Chat with the AI Agent, streaming progress via SSE.
@@ -564,6 +600,8 @@ async def agent_chat_stream(
     """
     config = get_config()
     backend_id = _select_agent_chat_backend(config)
+    if request.model is not None and backend_id != "codex_app_server":
+        raise HTTPException(status_code=400, detail="Per-turn model selection requires Codex")
     supports_server_cancellation = backend_id in {"codex_app_server", "external_runtime"}
 
     session_id = request.session_id or str(uuid.uuid4())
@@ -571,6 +609,10 @@ async def agent_chat_stream(
     queue: asyncio.Queue = asyncio.Queue()
     cancel_event = threading.Event()
     request_id = request.request_id or str(uuid.uuid4())
+    if request.automatic_review is not None:
+        if backend_id != "codex_app_server":
+            raise HTTPException(409, "自动复核仅支持原生 Codex 订阅")
+        await asyncio.to_thread(validate_automatic_review, config, request, session_id)
     skill_selection = session_service.resolve_skill_selection(
         config,
         session_id,
@@ -579,10 +621,13 @@ async def agent_chat_stream(
     skills = skill_selection.effective_skill_ids
     selected_skill_ids = skill_selection.selected_skill_ids_update
     stream_ctx = _build_agent_chat_context(request, config, skills)
+    if request.automatic_review is not None and (skills or stream_ctx.get("strategy_authoring_prompt")):
+        raise HTTPException(409, "当前对话已有技能或策略上下文，不能自动复核")
 
+    request_key = _stream_key(request_id)
     if supports_server_cancellation:
         with _ACTIVE_CANCELLABLE_STREAMS_LOCK:
-            if _stream_key(request_id) in _ACTIVE_CANCELLABLE_STREAMS:
+            if request_key in _ACTIVE_CANCELLABLE_STREAMS:
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -590,7 +635,44 @@ async def agent_chat_stream(
                         "message": "This Agent request is already running",
                     },
                 )
-            _ACTIVE_CANCELLABLE_STREAMS[_stream_key(request_id)] = cancel_event
+            _ACTIVE_CANCELLABLE_STREAMS[request_key] = cancel_event
+            _ACTIVE_STREAM_SESSIONS[request_key] = _stream_key(session_id)
+
+    def unregister_stream():
+        if supports_server_cancellation:
+            with _ACTIVE_CANCELLABLE_STREAMS_LOCK:
+                if _ACTIVE_CANCELLABLE_STREAMS.get(request_key) is cancel_event:
+                    _ACTIVE_CANCELLABLE_STREAMS.pop(request_key, None)
+                    _ACTIVE_STREAM_SESSIONS.pop(request_key, None)
+
+    async def check_subscription():
+        # FastAPI has consumed the body. Keep an ASGI receive pending while
+        # checking usage: is_disconnected() alone can miss a closed connection
+        # behind BaseHTTPMiddleware. Release the reader before SSE takes over.
+        watcher = asyncio.create_task(http_request.receive()) if http_request is not None else None
+        try:
+            await asyncio.to_thread(check_claude_before_primary, request_id, session_id)
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                if not watcher.cancelled() and watcher.result()["type"] == "http.disconnect":
+                    cancel_event.set()
+
+    if request.automatic_review is not None:
+        try:
+            if request.automatic_review.claude_code:
+                await check_subscription()
+            # A stopped request must not spend its first-turn claim or call Codex.
+            if (http_request is not None and await http_request.is_disconnected()) or cancel_event.is_set():
+                raise HTTPException(409, detail={
+                    "error": "request_cancelled",
+                    "message": "本轮协作已取消，未调用主模型。",
+                })
+            await asyncio.to_thread(reserve_automatic_review, request_id, session_id)
+        except BaseException:
+            unregister_stream()
+            raise
 
     def progress_callback(event: dict):
         if supports_server_cancellation and cancel_event.is_set():
@@ -625,6 +707,29 @@ async def agent_chat_stream(
                 "error_code": getattr(result, "error_code", None),
                 "request_id": request_id,
             })
+            if getattr(result, "assistant_message_id", None):
+                event["assistant_message_id"] = str(result.assistant_message_id)
+            if backend_id == "codex_app_server":
+                event.update({
+                    "requested_model": request.model,
+                    "model_source": getattr(result, "model_source", None),
+                    "model": getattr(result, "model", "") or None,
+                    "account_type": getattr(result, "account_type", None),
+                    "route": getattr(result, "route", None),
+                    "isolation_verified": getattr(result, "isolation_verified", False),
+                })
+                if request.automatic_review is not None and result.success:
+                    try:
+                        if not event.get("assistant_message_id") or event["error_code"]:
+                            raise ValueError("unverified parent")
+                        event["automatic_reviews"] = automatic_reviews(
+                            request.automatic_review, session_id, int(event["assistant_message_id"]),
+                            request.model, cancel_event,
+                        )
+                    except Exception as exc:
+                        # A persisted primary answer must survive an unavailable reviewer.
+                        logger.warning("Automatic review unavailable (%s)", type(exc).__name__)
+                        event["review_check_failed"] = True
             asyncio.run_coroutine_threadsafe(queue.put(event), loop)
         except Exception as exc:
             logger.error("Agent stream error: %s", exc)
@@ -650,6 +755,8 @@ async def agent_chat_stream(
                         skills or None,
                         request.capabilities,
                     )
+                if request.model is not None:
+                    executor.model = request.model
                 turn = await asyncio.to_thread(
                     executor.prepare_turn,
                     message=request.message,
@@ -657,6 +764,8 @@ async def agent_chat_stream(
                     context=stream_ctx,
                     selected_skill_ids=selected_skill_ids,
                 )
+                if request.automatic_review is not None:
+                    turn = await asyncio.to_thread(isolate_automatic_turn, turn)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -722,10 +831,7 @@ async def agent_chat_stream(
             except Exception as exc:
                 logger.warning("agent executor cleanup error (ignored): %s", exc, exc_info=True)
             finally:
-                if supports_server_cancellation:
-                    with _ACTIVE_CANCELLABLE_STREAMS_LOCK:
-                        if _ACTIVE_CANCELLABLE_STREAMS.get(_stream_key(request_id)) is cancel_event:
-                            _ACTIVE_CANCELLABLE_STREAMS.pop(_stream_key(request_id), None)
+                unregister_stream()
 
     return StreamingResponse(
         event_generator(),

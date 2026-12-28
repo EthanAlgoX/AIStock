@@ -130,6 +130,12 @@ class TestExtractStockCode(unittest.TestCase):
     def test_lowercase_us_ticker_with_analysis_hint(self):
         self.assertEqual(_extract_stock_code("分析tsla"), "TSLA")
 
+    def test_json_literals_do_not_attach_a_stock_to_a_portfolio(self):
+        sample = '分析 {"quote_cny":158,"account_currency":"USD","total_equity":null,"reason":"fx_unverified"}'
+        self.assertEqual(_extract_stock_code(sample), "")
+        self.assertEqual(_extract_stock_code('分析 [true, false, null]，看看 tsla'), "TSLA")
+        self.assertEqual(_extract_stock_code("分析 TRUE"), "TRUE")
+
     def test_lowercase_us_ticker_bare(self):
         self.assertEqual(_extract_stock_code("tsla"), "TSLA")
 
@@ -2606,7 +2612,7 @@ class TestEventMonitorAsync(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(manager_factory.call_count, 2)
         for manager in managers:
-            manager.get_realtime_quote.assert_called_once_with("600519")
+            manager.get_realtime_quote.assert_called_once_with("600519", prefer_verified=True)
         self.assertEqual(len(triggered), 2)
 
     async def test_check_volume_safe_when_fetch_returns_none(self):

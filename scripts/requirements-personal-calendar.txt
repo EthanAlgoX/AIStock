@@ -1,0 +1,7 @@
+# Pure Python wheels for the isolated macOS alert acceptance process.
+# The project interpreter supplies pandas, numpy and python-dateutil.
+exchange-calendars==4.13.4 --hash=sha256:81527406b14087b12d0b72b4ffed2c2a523e549aadee1f69ee9c41cefd8c1bbd
+korean-lunar-calendar==0.3.1 --hash=sha256:392757135c492c4f42a604e6038042953c35c6f449dda5f27e3f86a7f9c943e5
+pyluach==2.3.0 --hash=sha256:4497b731aef59508b079dbf5f00bc5bf4329ac45090a6cd37b5a83756f0e69ab
+toolz==1.0.0 --hash=sha256:292c8f1c4e7516bf9086f8850935c799a874039c8bcf959d47b600e4c44a6236
+tzdata==2025.2 --hash=sha256:1a403fada01ff9221ca8044d701868fa132215d84beb92242d9acd2147f667a8

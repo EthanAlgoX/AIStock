@@ -87,6 +87,25 @@ function getResponse(error: unknown): ResponseLike | undefined {
   return response && typeof response === 'object' ? response : undefined;
 }
 
+/** Report the first affected sale, which may come after the proposed entry. */
+export function getOversellDetail(error: unknown) {
+  const response = getResponse(error);
+  const data = response?.data;
+  if (response?.status !== 409 || !isRecord(data) || !isRecord(data.detail)
+      || extractErrorCode(data) !== 'portfolio_oversell') {
+    return null;
+  }
+  const { trade_date: date, requested_quantity: requested, available_quantity: available } = data.detail;
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date))
+      || new Date(date).toISOString().slice(0, 10) !== date
+      || typeof requested !== 'number' || !Number.isFinite(requested)
+      || typeof available !== 'number' || !Number.isFinite(available) || available < 0 || requested <= available) {
+    return null;
+  }
+  const shortfall = Number((requested - available).toFixed(8));
+  return shortfall > 0 ? { date, requested, available, shortfall } : null;
+}
+
 function getErrorCode(error: unknown): string | undefined {
   return isRecord(error) && typeof (error as ErrorCarrier).code === 'string'
     ? (error as ErrorCarrier).code

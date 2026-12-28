@@ -82,6 +82,20 @@ def _codex_surface() -> ToolSurface:
     return ToolSurface(registry)
 
 
+def test_codex_ambiguous_portfolio_scope_rejected_before_startup() -> None:
+    for message in ("请比较账户 #1 和 #2", "账户 #1２ 截至 2026年2月30日", "账户 #12 昨天的持仓"):
+        request = _request(
+            user_message=message,
+            capability_manifest={"toolIds": ["get_portfolio_snapshot"]},
+        )
+        with patch("src.agent.codex_agent_backend.build_hardened_command") as spawn:
+            result = CodexAgentBackend(_codex_surface(), SimpleNamespace()).run(request)
+        assert not result.success
+        assert result.error_code == "portfolio_scope_required"
+        assert result.total_steps == 0
+        spawn.assert_not_called()
+
+
 def test_agent_run_request_does_not_carry_tool_dependencies() -> None:
     names = {item.name for item in fields(AgentRunRequest)}
     assert "tool_registry" not in names
@@ -303,6 +317,16 @@ class _FakeTransport:
     def __exit__(self, exc_type, exc, traceback):
         return None
 
+    safe_cwd = "/isolated"
+
+    def request(self, method, params):
+        if method == "account/read":
+            return {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True}
+        if method == "model/list":
+            return {"data": [{"model": "gpt-5.4", "isDefault": True}]}
+        assert method == "config/read"
+        return {"config": {"model_provider": "openai", "openai_base_url": None, "chatgpt_base_url": None}}
+
     def start_thread(self, **kwargs):
         self.thread_kwargs = kwargs
         return "thread-1"
@@ -316,11 +340,16 @@ class _FakeTransport:
     def run_turn(self, thread_id, text, timeout=None, cancel_event=None):
         return TurnResult(
             turn_id="turn-1",
-            final_text="codex answer",
+            final_text="codex answer", model="gpt-5.4",
         )
 
     def thread_metadata(self, thread_id):
-        return {"active_permission_profile": {"id": "dsa_gate_a"}}
+        return {
+            "active_permission_profile": {"id": "dsa_gate_a"}, "model": "gpt-5.4",
+            "model_provider": "openai", "isolated_dynamic_tools": True,
+            "approval_policy": "never", "cwd_matches": True, "runtime_roots_match": True,
+            "sandbox": {"type": "readOnly", "networkAccess": False},
+        }
 
 
 def test_codex_backend_uses_tool_surface_and_ephemeral_transport(monkeypatch) -> None:
@@ -335,7 +364,7 @@ def test_codex_backend_uses_tool_surface_and_ephemeral_transport(monkeypatch) ->
     assert result.success is True
     assert result.final_answer == "codex answer"
     assert result.backend == "codex_app_server"
-    assert result.model == "Codex"
+    assert result.model == "gpt-5.4"
     assert result.total_steps == 1
     assert result.tool_calls_log[0]["tool"] == "echo"
     assert _FakeTransport.last.kwargs["tool_surface"] is surface
@@ -549,7 +578,7 @@ def test_codex_backend_keeps_pre_turn_failure_at_zero_steps(monkeypatch) -> None
     assert result.error_code == "protocol_error"
     assert result.error_message == "Codex Agent 暂时无法完成本次问股，请前往 Agent 设置查看运行状态。"
     assert "thread-123" not in result.error_message
-    assert result.diagnostics["internal_error"] == "turn/start failed for thread-123"
+    assert result.diagnostics["internal_error"] == "protocol_error"
     assert result.total_steps == 0
 
 
@@ -609,3 +638,20 @@ def test_app_server_usage_uses_documented_last_turn_counts_only() -> None:
         "completion_tokens_details": {"reasoning_tokens": 12},
     }
     assert normalize_token_usage_notification({"tokenUsage": {"last": {}}}) is None
+
+
+def test_codex_formal_empty_grant_requires_native_isolation_before_history(monkeypatch):
+    monkeypatch.setattr("src.agent.codex_agent_backend.build_hardened_command", lambda **kwargs: ["codex"])
+    backend = CodexAgentBackend(ToolSurface.empty(), SimpleNamespace(), transport_factory=_FakeTransport)
+    request = _request(model="gpt-5.4", capability_manifest={"toolIds": []})
+    result = backend.run(request)
+    assert result.success and result.diagnostics["isolation_verified"]
+    assert _FakeTransport.last.thread_kwargs["tool_names"] == []
+    assert _FakeTransport.last.thread_kwargs["model"] == "gpt-5.4"
+    monkeypatch.setattr(_FakeTransport, "thread_metadata", lambda *args: {})
+    failed = backend.run(request)
+    assert not failed.success and failed.error_code == "capability_unsupported"
+    assert _FakeTransport.last.injected is None
+    unknown = backend.run(_request(model="gpt-unknown", capability_manifest={"toolIds": []}))
+    assert unknown.error_code == "model_unavailable"
+    assert _FakeTransport.last.injected is None

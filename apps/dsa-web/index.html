@@ -3,9 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/tradebot-mark.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <script>
       (() => {
+        if (location.pathname === '/device') {
+          document.querySelector('link[rel="manifest"]').href = '/device.webmanifest';
+        }
         const storageKey = 'theme';
         const root = document.documentElement;
         const storedTheme = localStorage.getItem(storageKey);
@@ -18,6 +22,8 @@
       })();
     </script>
     <meta name="application-name" content="AI Stock" />
+    <link rel="apple-touch-icon" href="/aistock-180.png" />
+    <meta name="theme-color" content="#191d24" />
     <meta name="description" content="AI Stock — Connect market data, expert collaboration and AI-powered stock research." />
     <title>AI Stock</title>
   </head>

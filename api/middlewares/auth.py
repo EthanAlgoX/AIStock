@@ -106,6 +106,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         cookie_val = request.cookies.get(COOKIE_NAME)
+        # Never add device paths to EXEMPT_PATHS. Only these exact actions can
+        # authenticate via a separate device credential, after TLS and origin checks.
+        if access_mode() == "server" and (request.method, path) in {
+            ("POST", "/api/v1/devices/redeem"), ("GET", "/api/v1/devices/inbox"),
+            ("DELETE", "/api/v1/devices/inbox/session"),
+        }:
+            from starlette.concurrency import run_in_threadpool
+            from src.services.inbox_devices import authenticate_device
+            if cookie_val:
+                return JSONResponse(status_code=403, content={"error": "separate_browser_required"})
+            if not await run_in_threadpool(authenticate_device, request):
+                return JSONResponse(status_code=401, content={"error": "device_authorization_required"},
+                                    headers={"Cache-Control": "no-store"})
+            return await call_next(request)
         if cookie_val and cookie_val.startswith('member:'):
             from src.services.member_service import MemberService
             from src.services.member_policy import member_api_allowed
@@ -131,6 +145,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 },
             )
 
+        request.state.server_owner = access_mode() == 'server'
         return await _tracked_request(request, call_next, 'owner')
 
 

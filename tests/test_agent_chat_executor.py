@@ -9,7 +9,34 @@ from unittest.mock import patch
 
 from src.agent.agent_backend import AgentRunResult
 from src.agent.chat_executor import AgentChatExecutor
-from src.agent.executor import PreparedAgentChat
+from src.agent.executor import PreparedAgentChat, prepare_agent_chat
+
+
+def test_empty_codex_capability_manifest_is_not_an_exchange_in_chat_history():
+    manifest = {"toolIds": [], "skillIds": [], "mcpServers": [], "dataSources": [],
+                "expertIds": [], "expertTeamIds": [], "runtimePolicy": {
+                    "gatewayServer": "local", "gatewayToolIds": [], "runtimeToolIds": [], "isolationVersion": 1}}
+
+    def prepare(history, **context):
+        with patch("src.agent.executor.build_visible_chat_history", return_value=history):
+            return prepare_agent_chat(
+                message="分析合成数据", session_id="isolated", context={"capability_manifest": manifest, **context},
+                config=SimpleNamespace(), context_llm_adapter=None, skill_instructions="", default_skill_policy="",
+                use_legacy_default_prompt=False, use_codex_prompt=True, include_provider_trace=False,
+            )
+
+    fresh = prepare([])
+    assert fresh.history_messages == []
+    assert fresh.capability_manifest == manifest
+    assert "本轮没有工具权限" in fresh.system_prompt
+    assert "用户给出完整数字的假设或合成示例，可以按要求做四则运算" in fresh.system_prompt
+    assert "不联网、不调用工具、不重算已有研究结果、不改变候选和分数" in fresh.system_prompt
+    assert "不得据此推测真实持仓或执行交易" in fresh.system_prompt
+    history = [{"role": "user", "content": "上一轮问题"}, {"role": "assistant", "content": "上一轮回答"}]
+    assert prepare(history).history_messages == history
+    assert "600519" in prepare([], stock_code="600519").history_messages[0]["content"]
+    manifest["dataSources"] = [{"id": "authorized"}]
+    assert "authorized" in prepare([]).history_messages[0]["content"]
 
 
 class _Backend:

@@ -1153,6 +1153,11 @@ def start_api_server(
 
     probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
+        # Match Electron and asyncio on a fast local restart. Closed connections
+        # in TIME_WAIT are reusable, an active listener still owns its port.
+        if (os.name == "posix" and host in {"127.0.0.1", "::1"}
+                and os.getenv("DSA_DESKTOP_MODE", "").lower() == "true"):
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind((host, port))
     except OSError as exc:
         raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc
@@ -1252,6 +1257,14 @@ def start_api_server(
     def run_server():
         try:
             uvicorn_server.run()
+            # Some Uvicorn releases return from Server.run() on a failed
+            # lifespan. Match uvicorn.run()'s startup failure in that case.
+            lifespan = getattr(uvicorn_server, "lifespan", None)
+            if (not uvicorn_server.started and not stop_requested.is_set()
+                    and getattr(lifespan, "startup_failed", False)):
+                from uvicorn.main import STARTUP_FAILURE
+
+                startup_error.append(SystemExit(STARTUP_FAILURE))
         except BaseException as exc:  # uvicorn also uses SystemExit for startup failure
             if not (stop_requested.is_set() and isinstance(exc, asyncio.CancelledError)):
                 startup_error.append(exc)
@@ -1282,6 +1295,9 @@ def start_api_server(
     logger.info("正在等待 FastAPI 应用初始化完成（最多 %.1fs）: %s:%s", timeout_seconds, host, port)
     try:
         while True:
+            # Check the error after observing thread exit so a failure cannot
+            # race the generic "exited before ready" diagnostic.
+            running = thread.is_alive()
             if startup_error:
                 raise RuntimeError(
                     f"FastAPI server failed to start: {host}:{port}; {startup_error[0]}"
@@ -1289,7 +1305,7 @@ def start_api_server(
             if uvicorn_server.started:
                 logger.info(f"FastAPI 服务已启动: http://{host}:{port}")
                 return
-            if not thread.is_alive():
+            if not running:
                 raise RuntimeError(f"FastAPI 服务器在应用就绪前退出: {host}:{port}")
             remaining = wait_deadline - time.monotonic()
             if remaining <= 0:

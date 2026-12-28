@@ -35,6 +35,7 @@ function toSnakeRulePayload(payload: AlertRuleCreateRequest): Record<string, unk
   if (payload.parameters !== undefined) {
     request.parameters = omitUndefined({
       direction: payload.parameters.direction,
+      trigger_mode: payload.parameters.triggerMode,
       price: payload.parameters.price,
       change_pct: payload.parameters.changePct,
       multiplier: payload.parameters.multiplier,
@@ -87,8 +88,8 @@ function toNotificationListParams(query: AlertNotificationListQuery = {}): Recor
 }
 
 export const alertsApi = {
-  async status(): Promise<AlertReadiness> {
-    const response = await apiClient.get('/api/v1/alerts/status');
+  async status(target?: string): Promise<AlertReadiness> {
+    const response = await apiClient.get('/api/v1/alerts/status', { params: { include_coverage: true, target } });
     return toCamelCase<AlertReadiness>(response.data);
   },
   async updateRule(ruleId: number, payload: AlertRuleCreateRequest): Promise<AlertRuleItem> {
@@ -145,7 +146,17 @@ export const alertsApi = {
   },
 };
 
+export interface AlertCoverageGap {
+  ruleId: number;
+  target: string;
+  start: string;
+  end: string;
+  cause: 'missed_check' | 'no_sample';
+  verifiedHours: boolean;
+}
+
 export interface AlertReadiness {
+  coverageGaps?: AlertCoverageGap[];
   enabled: boolean;
   intervalMinutes: number;
   owner: string;

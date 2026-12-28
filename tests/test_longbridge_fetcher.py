@@ -504,7 +504,7 @@ class TestLongbridgeFetcherMocked(unittest.TestCase):
     def test_realtime_quote_basic(self):
         """Verify computed fields: turnover_rate, pe_ratio, etc."""
         fetcher, ctx = self._make_fetcher_with_mock_ctx()
-        ctx.quote.return_value = [self._make_mock_quote()]
+        ctx.quote.return_value = [self._make_mock_quote(timestamp=1718172800)]
         ctx.static_info.return_value = [self._make_mock_static()]
         ctx.history_candlesticks_by_offset.return_value = []
 
@@ -513,6 +513,7 @@ class TestLongbridgeFetcherMocked(unittest.TestCase):
         self.assertIsNotNone(quote)
         self.assertEqual(quote.code, "AAPL")
         self.assertEqual(quote.source, RealtimeSource.LONGBRIDGE)
+        self.assertEqual(quote.provider_timestamp, "2024-06-12T06:13:20+00:00")
         self.assertAlmostEqual(quote.price, 253.79, places=2)
         self.assertAlmostEqual(quote.change_pct, 2.90, places=0)
         self.assertEqual(quote.name, "苹果")

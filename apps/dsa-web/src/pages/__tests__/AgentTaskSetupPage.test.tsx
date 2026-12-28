@@ -14,6 +14,8 @@ const ScheduleDestination = () => {
 
 const api = vi.hoisted(() => ({
   getCapabilities: vi.fn(),
+  getStatus: vi.fn(),
+  getModels: vi.fn(),
   createTask: vi.fn(),
   runTask: vi.fn(),
   getRun: vi.fn(),
@@ -25,6 +27,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("../../components/agent/DefaultTaskLauncher", () => ({ default: () => null }));
 
+vi.mock("../../api/agent", () => ({ agentApi: api }));
 vi.mock("../../api/workspace", () => ({
   workspaceApi: api,
 }));
@@ -71,6 +74,7 @@ describe("AgentTaskSetupPage", () => {
     localStorage.clear();
     localStorage.setItem('dsa.uiLanguage', 'zh');
     vi.clearAllMocks();
+    api.getStatus.mockResolvedValue({ backend: 'litellm' });
     useWorkspaceRunStore.setState({ runs: {} });
     api.listRuns.mockResolvedValue([]);
     api.listStrategies.mockResolvedValue([
@@ -95,6 +99,33 @@ describe("AgentTaskSetupPage", () => {
     api.createTask.mockResolvedValue(task);
     api.runTask.mockResolvedValue(run);
     api.getRun.mockResolvedValue(run);
+  });
+
+  it("pins the verified subscription model only to this research run", async () => {
+    api.getStatus.mockResolvedValue({ backend: "codex_app_server", available: true, route: "chatgpt_subscription", isolationVerified: true });
+    api.getModels.mockResolvedValue([
+      { provider: "codex_app_server", model: "gpt-5", isPrimary: true },
+      { provider: "codex_app_server", model: "gpt-5-mini" },
+    ]);
+    render(<MemoryRouter><AgentTaskSetupPage mode="research" /></MemoryRouter>);
+    const selector = await screen.findByRole("combobox", { name: "本次手动研究的 Codex 模型" });
+    expect(selector).toHaveValue("gpt-5");
+    fireEvent.change(selector, { target: { value: "gpt-5-mini" } });
+    fireEvent.click(screen.getByRole("option", { name: /贵州茅台/ }));
+    const button = screen.getByRole("button", { name: "运行单股分析" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(api.runTask).toHaveBeenCalledWith("task-research", "gpt-5-mini", expect.any(Number), "research"));
+    expect(api.createTask.mock.calls[0][0].config).not.toHaveProperty("requestedModel");
+  });
+
+  it("stops a Codex run before it can switch to a paid connection", async () => {
+    api.getStatus.mockResolvedValue({ backend: "codex_app_server", available: false, route: "api_key", message: "订阅不可用" });
+    render(<MemoryRouter><AgentTaskSetupPage mode="research" /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("option", { name: /贵州茅台/ }));
+    expect(await screen.findByText("订阅不可用")).toBeVisible();
+    expect(screen.getByRole("button", { name: "运行单股分析" })).toBeDisabled();
+    expect(api.getModels).not.toHaveBeenCalled();
   });
 
   it("configures market, stock, task capabilities, and a research run preview", async () => {

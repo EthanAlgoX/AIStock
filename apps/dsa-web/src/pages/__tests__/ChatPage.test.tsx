@@ -26,6 +26,8 @@ function createDeferred<T>() {
 const {
   mockGetSkills,
   mockGetStatus,
+  mockReviewConnections,
+  mockGetModels,
   mockGetCapabilities,
   mockListRuns,
   mockGetRun,
@@ -44,6 +46,8 @@ const {
 } = vi.hoisted(() => ({
   mockGetSkills: vi.fn(),
   mockGetStatus: vi.fn(),
+  mockReviewConnections: vi.fn(),
+  mockGetModels: vi.fn(),
   mockGetCapabilities: vi.fn(),
   mockListRuns: vi.fn(),
   mockGetRun: vi.fn(),
@@ -63,6 +67,7 @@ const {
     { canonicalCode: '300750.SZ', displayCode: '300750', nameZh: '宁德时代', aliases: [], market: 'CN', assetType: 'stock', active: true },
     { canonicalCode: '688981.SH', displayCode: '688981', nameZh: '中芯国际', aliases: ['SMIC'], market: 'CN', assetType: 'stock', active: true },
     { canonicalCode: 'BABA', displayCode: 'BABA', nameZh: '阿里巴巴', aliases: [], market: 'US', assetType: 'stock', active: true },
+    { canonicalCode: 'NVEC', displayCode: 'NVEC', nameZh: 'NVE', aliases: [], market: 'US', assetType: 'stock', active: true },
     { canonicalCode: '09988.HK', displayCode: '09988', nameZh: '阿里巴巴', aliases: [], market: 'HK', assetType: 'stock', active: true },
   ],
 }));
@@ -109,6 +114,8 @@ vi.mock('../../api/agent', () => ({
   agentApi: {
     getSkills: mockGetSkills,
     getStatus: mockGetStatus,
+    reviewConnections: mockReviewConnections,
+    getModels: mockGetModels,
     deleteChatSession: mockDeleteChatSession,
     sendChat: mockSendChat,
   },
@@ -1316,6 +1323,112 @@ describe('ChatPage', () => {
     });
   });
 
+  it('sends a selected model only through a confirmed Codex connection', async () => {
+    mockGetStatus.mockResolvedValueOnce({
+      backend: 'codex_app_server', available: true, isolationVerified: true,
+      route: 'chatgpt_subscription', accountType: 'chatgpt', modelCount: 1,
+    });
+    mockGetModels.mockResolvedValueOnce([{ model: 'gpt-5.4', provider: 'codex_app_server' }]);
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    const select = await screen.findByRole('combobox', { name: '选择 Codex 模型' });
+    await screen.findByRole('option', { name: 'gpt-5.4' });
+    fireEvent.change(select, { target: { value: 'gpt-5.4' } });
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), { target: { value: '测试问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledWith(
+      expect.objectContaining({ model: 'gpt-5.4' }), expect.any(Object),
+    ));
+  });
+
+  it.each([
+    ['check', false, { focus: 'counterexample' }],
+    ['codex:gpt-other', true, { focus: 'counterexample', codex_model: 'gpt-other' }],
+    ['claude_code', true, { focus: 'counterexample', claude_code: true }],
+  ] as const)('scopes %s to one isolated turn and never combines reviewers', async (mode, eligible, expected) => {
+    mockGetStatus.mockResolvedValueOnce({
+      backend: 'codex_app_server', available: true, isolationVerified: true,
+      route: 'chatgpt_subscription', accountType: 'chatgpt', modelCount: 2,
+    });
+    mockGetModels.mockResolvedValueOnce(['gpt-main', 'gpt-other'].map(model => ({ model, provider: 'codex_app_server' })));
+    mockReviewConnections.mockResolvedValueOnce([
+      { target: 'claude_code', version: '2.1.357', available: false, may_check_usage: eligible,
+        error_code: eligible ? 'metering_unverified' : 'auth_token_detected' },
+      { target: 'workbuddy', clients: [
+        { edition: 'cn', version: '5.14.1', error_code: 'billing_status_unavailable' },
+        { edition: 'global', version: '5.12.5', error_code: 'billing_status_unavailable' },
+      ] },
+    ]);
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    await screen.findByRole('option', { name: 'gpt-main' });
+    fireEvent.change(screen.getByLabelText('选择 Codex 模型'), { target: { value: 'gpt-main' } });
+    const picker = screen.getByLabelText('本轮协作');
+    const claude = within(picker).getByRole('option', { name: '仅 Claude Code 订阅复核一次' });
+    expect(claude).toBeDisabled();
+    fireEvent.change(picker, { target: { value: 'check' } });
+    expect(claude).toBeDisabled();
+    await screen.findByText('WorkBuddy AI 5.12.5');
+    expect(screen.getByTestId('review-connections')).toHaveTextContent('WorkBuddy 5.14.1');
+    expect(mockStartStream).not.toHaveBeenCalled();
+    if (eligible) {
+      expect(claude).toBeEnabled();
+      fireEvent.change(picker, { target: { value: mode } });
+    } else {
+      expect(claude).toBeDisabled();
+      expect(screen.getByTestId('review-connections')).toHaveTextContent('检测到认证令牌');
+      fireEvent.change(picker, { target: { value: 'claude_code' } });
+    }
+    expect(picker).toHaveValue(mode);
+    if (mode === 'claude_code') {
+      expect(screen.getByText(/不消耗主答额度/)).toHaveTextContent('仅向 Claude Code 发送一次不超过 2000 字的完整主答');
+      expect(screen.getByText(/不消耗主答额度/)).toHaveTextContent('WorkBuddy 不接收正文');
+    } else {
+      expect(screen.getByText(/主答完成后自动检查.*两端均不接收正文.*发送问题会使用主模型订阅额度/)).toBeInTheDocument();
+      expect(screen.queryByText(/不消耗主答额度/)).not.toBeInTheDocument();
+    }
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), { target: { value: '测试问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(picker).toHaveValue('off'));
+    expect(mockReviewConnections).toHaveBeenCalledTimes(1);
+    expect(mockStartStream).toHaveBeenCalledTimes(1);
+    const [payload] = mockStartStream.mock.calls[0];
+    expect(payload.model).toBe('gpt-main');
+    expect(payload.automatic_review).toEqual(expected);
+    expect(payload.context).toBeUndefined();
+    expect(payload.skills).toEqual([]);
+    expect(payload.capabilities).toEqual({
+      skillIds: [], toolIds: [], mcpIds: [], dataSourceIds: [], expertIds: [], expertTeamIds: [],
+    });
+  });
+
+  it('retains a rejected draft without authorizing a second question', async () => {
+    mockGetStatus.mockResolvedValueOnce({
+      backend: 'codex_app_server', available: true, isolationVerified: true,
+      route: 'chatgpt_subscription', accountType: 'chatgpt', modelCount: 1,
+    });
+    mockGetModels.mockResolvedValueOnce([{ model: 'gpt-main', provider: 'codex_app_server' }]);
+    mockReviewConnections.mockResolvedValueOnce([{ target: 'claude_code', may_check_usage: true }]);
+    // A preflight refusal finishes the stream without firing onAccepted.
+    mockStartStream.mockResolvedValueOnce(undefined);
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    await screen.findByRole('option', { name: 'gpt-main' });
+    fireEvent.change(screen.getByLabelText('选择 Codex 模型'), { target: { value: 'gpt-main' } });
+    const picker = screen.getByLabelText('本轮协作');
+    fireEvent.change(picker, { target: { value: 'check' } });
+    await waitFor(() => expect(within(picker).getByRole('option', { name: /仅 Claude Code/ })).toBeEnabled());
+    fireEvent.change(picker, { target: { value: 'claude_code' } });
+    const editor = screen.getByPlaceholderText(/分析 600519/);
+    const submit = screen.getByRole('button', { name: '发送' });
+    fireEvent.change(editor, { target: { value: '未受理的原问题' } });
+    fireEvent.click(submit);
+    expect(mockStartStream.mock.calls[0][0].automatic_review).toMatchObject({ claude_code: true });
+    expect(picker).toHaveValue('off');
+    expect(editor).toHaveValue('未受理的原问题');
+    fireEvent.change(editor, { target: { value: '新的问题' } });
+    fireEvent.click(submit);
+    expect(mockStartStream).toHaveBeenCalledTimes(2);
+    expect(mockStartStream.mock.calls[1][0]).not.toHaveProperty('automatic_review');
+  });
+
   it('adds the quick-question stock context only for Codex', async () => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',
@@ -1584,7 +1697,11 @@ describe('ChatPage', () => {
     });
   });
 
-  it('does not guess when one stock name maps to multiple markets', async () => {
+  it.each([
+    ['分析阿里巴巴'],
+    ['分析 {"total_equity":null,"reason":"fx_unverified"}'],
+    ['分析 investments 的收益'],
+  ])('leaves ambiguous names and fragments without a stock context in %s', async (message) => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',
       available: true,
@@ -1599,7 +1716,7 @@ describe('ChatPage', () => {
     );
 
     fireEvent.change(await screen.findByPlaceholderText(/分析 600519/), {
-      target: { value: '分析阿里巴巴' },
+      target: { value: message },
     });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
 
@@ -2622,6 +2739,13 @@ describe('extractStockCodeFromMessage', () => {
     expect(extractStockCodesFromMessage('分析 AAPL 和 600519 的差异')).toEqual(['AAPL', '600519']);
     expect(extractStockCodesFromMessage('AAPL 和 TSLA 哪个更值得买')).toEqual(['AAPL', 'TSLA']);
     expect(extractStockCodesFromMessage('比较 BRK.B 和 AAPL')).toEqual(['BRK.B', 'AAPL']);
+  });
+
+  it('does not attach a stock to JSON portfolio flags or missing totals', () => {
+    const data = '分析 {"quote_cny":158,"account_currency":"USD","total_equity":null,"reason":"fx_unverified"}';
+    expect(extractStockCodesFromMessage(data)).toEqual([]);
+    expect(extractStockCodesFromMessage('分析 [true, false, null]，看看 tsla')).toEqual(['TSLA']);
+    expect(extractStockCodesFromMessage('分析 TRUE')).toEqual(['TRUE']);
   });
 
   it('extracts lowercase tickers only with explicit stock intent hints', () => {

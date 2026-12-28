@@ -16,7 +16,7 @@ import pandas as pd
 import requests
 
 from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS
-from .realtime_types import UnifiedRealtimeQuote, RealtimeSource
+from .realtime_types import UnifiedRealtimeQuote, RealtimeSource, provider_time_iso
 from .us_index_mapping import is_us_stock_code
 
 logger = logging.getLogger(__name__)
@@ -132,6 +132,7 @@ class FinnhubFetcher(BaseFetcher):
         return UnifiedRealtimeQuote(
             code=symbol,
             source=RealtimeSource.FALLBACK,
+            provider_timestamp=provider_time_iso(data.get("t")),
             price=price,
             change_pct=round(change_pct, 2) if change_pct is not None else None,
             change_amount=round(change_amount, 4) if change_amount is not None else None,

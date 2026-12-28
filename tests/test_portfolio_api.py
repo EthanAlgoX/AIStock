@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from fastapi.testclient import TestClient
+from tests.portfolio_clock import SHANGHAI_CLOSED, valuation_clock
 
 # Keep this test runnable when optional LLM runtime deps are not installed.
 try:
@@ -186,8 +187,9 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertAlmostEqual(account_snapshot["total_market_value"], 11000.0, places=6)
         self.assertAlmostEqual(account_snapshot["total_equity"], 11000.0, places=6)
 
+    @valuation_clock(SHANGHAI_CLOSED)
     def test_snapshot_include_realtime_false_skips_realtime_quote(self) -> None:
-        today = date.today()
+        today = SHANGHAI_CLOSED.date()
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",
             json={"name": "Fast", "broker": "Demo", "market": "cn", "base_currency": "CNY"},
@@ -371,7 +373,8 @@ class PortfolioApiTestCase(unittest.TestCase):
             self.assertEqual(payload["total"], 0)
             self.assertEqual(payload["items"], [])
 
-    def test_default_risk_hides_archived_account_snapshot_drawdown(self) -> None:
+    @patch("src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[])
+    def test_default_risk_hides_archived_account_snapshot_drawdown(self, _boards) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",
             json={"name": "Archived Risk", "broker": "Demo", "market": "cn", "base_currency": "CNY"},
@@ -447,7 +450,7 @@ class PortfolioApiTestCase(unittest.TestCase):
 
         with patch(
             "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
-            return_value=(None, None),
+            return_value=None,
         ), patch("api.v1.endpoints.portfolio.get_task_queue", return_value=queue):
             resp = self.client.post(
                 "/api/v1/portfolio/positions/600519/analysis",
@@ -483,7 +486,7 @@ class PortfolioApiTestCase(unittest.TestCase):
 
         with patch(
             "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
-            return_value=(None, None),
+            return_value=None,
         ), patch("api.v1.endpoints.portfolio.get_task_queue", return_value=queue):
             resp = self.client.post(
                 "/api/v1/portfolio/positions/600519.SH/analysis",
@@ -513,7 +516,7 @@ class PortfolioApiTestCase(unittest.TestCase):
 
         with patch(
             "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
-            return_value=(None, None),
+            return_value=None,
         ), patch("api.v1.endpoints.portfolio.get_task_queue", return_value=queue):
             resp = self.client.post(
                 "/api/v1/portfolio/positions/1810.HK/analysis",
@@ -550,7 +553,7 @@ class PortfolioApiTestCase(unittest.TestCase):
 
         with patch(
             "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
-            return_value=(None, None),
+            return_value=None,
         ), patch("api.v1.endpoints.portfolio.get_task_queue", return_value=queue):
             resp = self.client.post(
                 "/api/v1/portfolio/positions/600519/analysis",
@@ -642,6 +645,9 @@ class PortfolioApiTestCase(unittest.TestCase):
         detail = sell_resp.json()
         self.assertEqual(detail.get("error"), "portfolio_oversell")
         self.assertIn("Oversell detected", detail.get("message", ""))
+        self.assertEqual(detail["detail"], {
+            "trade_date": "2026-01-03", "requested_quantity": 20, "available_quantity": 10,
+        })
 
     def test_duplicate_full_close_sell_still_returns_conflict(self) -> None:
         create_resp = self.client.post(
@@ -851,6 +857,45 @@ class PortfolioApiTestCase(unittest.TestCase):
 
         missing_trade = self.client.delete("/api/v1/portfolio/trades/999999")
         self.assertEqual(missing_trade.status_code, 404)
+
+    def test_edits_that_uncover_a_later_sale_return_409_and_preserve_the_ledger(self) -> None:
+        api = "/api/v1/portfolio"
+        account = self.client.post(api + "/accounts", json={"name": "Split test", "market": "cn"})
+        self.assertEqual(account.status_code, 200)
+        aid = account.json()["id"]
+        key = {"account_id": aid, "symbol": "600519"}
+
+        def create(path, **data):
+            response = self.client.post(api + path, json={**key, **data})
+            self.assertEqual(response.status_code, 200, response.text)
+            return api + path + "/" + str(response.json()["id"])
+
+        buy = create("/trades", trade_date="2026-01-05", side="buy", quantity=10, price=100)
+        split = create("/corporate-actions", effective_date="2026-01-06", action_type="split_adjustment", split_ratio=2)
+        sale = create("/trades", trade_date="2026-01-08", side="sell", quantity=16, price=60)
+        reverse = dict(effective_date="2026-01-08", action_type="split_adjustment", split_ratio=0.5)
+
+        def ledger():
+            return [self.client.get(api + path, params={"account_id": aid}).json()
+                    for path in ("/trades", "/corporate-actions")]
+
+        before = ledger()
+        for response in (
+            self.client.delete(buy),
+            self.client.delete(split),
+            self.client.post(api + "/corporate-actions", json={**key, **reverse}),
+        ):
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()["error"], "portfolio_oversell")
+            self.assertIn("2026-01-08", response.json()["message"])
+        self.assertEqual(ledger(), before)
+
+        # Removing the dependent sale first makes each edit legal.
+        self.assertEqual(self.client.delete(sale).status_code, 200)
+        create("/corporate-actions", **reverse)
+        self.assertEqual(self.client.delete(split).status_code, 200)
+        self.assertEqual(self.client.delete(buy).status_code, 200)
+        self.assertEqual(self.client.delete(split).status_code, 404)
 
     def test_create_trade_busy_returns_409(self) -> None:
         with patch(

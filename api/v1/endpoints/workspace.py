@@ -443,7 +443,19 @@ def archive_task(task_id: str) -> dict[str, Any]:
 
 @router.post("/tasks/{task_id}/runs", status_code=202)
 def create_run(task_id: str, request: RunCreateRequest) -> dict[str, Any]:
-    return _call(lambda: _service().create_run(task_id, request.triggerType))
+    options = {
+        "client_request_id": request.clientRequestId,
+        "expected_version": request.expectedVersion,
+        "execution_model": request.executionModel,
+    }
+    return _call(lambda: _service().create_run(task_id, request.triggerType, **{
+        key: value for key, value in options.items() if value is not None
+    }))
+
+
+@router.get("/runs/receipts/{client_request_id}")
+def get_run_receipt(client_request_id: str) -> dict[str, Any]:
+    return _call(lambda: _service().run_receipt(client_request_id))
 
 
 @router.get("/runs")

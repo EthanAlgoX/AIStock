@@ -197,7 +197,10 @@ export default function AgentCapabilityPanel({
   const inlineChoices = {
     skills: { items: skills.map((item) => ({ id: item.id, name: item.name, description: item.description })), ids: selectedSkillIds, toggle: onToggleSkill },
     experts: { items: experts.map((item) => ({ id: String(item.id), name: item.name, leading: <ExpertAvatar id={item.id} name={item.name} avatar={item.avatar} />, description: `${item.style} · ${item.description}`, badge: item.builtIn ? "平台预置" : "自定义" })), ids: effectiveExpertIds.map(String), toggle: (id: string) => toggleExpert(Number(id)) },
-    tools: { items: tools.map((item) => ({ id: item.id, name: item.name, description: item.description })), ids: selectedToolIds, toggle: onToggleTool },
+    tools: { items: tools.map((item) => ({
+      id: item.id, name: item.id === "get_portfolio_snapshot" ? tx("组合快照") : item.name,
+      description: item.description,
+    })), ids: selectedToolIds, toggle: onToggleTool },
     mcp: { items: mcpConnections.map((item) => ({ id: item.id, name: item.name, description: `${item.transport} · ${item.location}`, badge: "已连接" })), ids: selectedMcpIds, toggle: onToggleMcp },
     data: { items: readyDataSources.map((item) => ({ id: item.sourceId, name: item.name, description: item.description, badge: dataSourceStatusLabel(item) })), ids: selectedDataSourceIds, toggle: onToggleDataSource },
   };
@@ -288,7 +291,7 @@ export default function AgentCapabilityPanel({
                         comfortable={inline}
                           key={tool.id}
                           active={selectedToolIds.includes(tool.id)}
-                          title={tool.name}
+                          title={tool.id === "get_portfolio_snapshot" ? tx("组合快照") : tool.name}
                           description={tool.description}
                           statusLabel={tx("已接通")}
                           onClick={() => onToggleTool(tool.id)}

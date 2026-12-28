@@ -162,37 +162,72 @@ def _compact_fundamental_context(fundamental_context: dict) -> dict:
     return compact
 
 
+def _valuation_summary(source: dict, unverified_count: int, *, fx_unverified: bool) -> dict:
+    """Never show a sum of priced rows as the value of the whole portfolio."""
+    limits = list(source.get("limitations") or [])
+    if fx_unverified and "fx_unverified" not in limits:
+        limits.append("fx_unverified")
+    complete = not (fx_unverified or unverified_count or {"price_missing", "price_stale"}.intersection(limits))
+    return {
+        "data_quality": source.get("data_quality", "ok") if complete else "partial",
+        "limitations": limits,
+        "unverified_count": unverified_count,
+        "fx_stale": fx_unverified,
+        "total_cash": None if fx_unverified else source.get("total_cash"),
+        "realized_pnl": None if fx_unverified else source.get("realized_pnl"),
+        "total_equity": source.get("total_equity") if complete else None,
+        "total_market_value": source.get("total_market_value") if complete else None,
+        "unrealized_pnl": source.get("unrealized_pnl") if complete else None,
+    }
+
+
 def _compact_portfolio_snapshot(snapshot: dict, include_positions: bool = False, top_n: int = 5) -> dict:
     """Shrink portfolio snapshot payload for default tool responses."""
+    from src.services.portfolio_risk_service import position_price_issue
+    from src.services.portfolio_service import fx_unverified, position_for_analysis
+
     if not isinstance(snapshot, dict):
         return {}
     compact_accounts = []
+    unverified_count = 0
+    aggregate_fx = fx_unverified(snapshot)
     for account in snapshot.get("accounts", []) or []:
         if not isinstance(account, dict):
             continue
-        positions = list(account.get("positions") or [])
-        positions = sorted(
-            positions,
-            key=lambda item: float((item or {}).get("market_value_base") or 0.0),
-            reverse=True,
-        )
+        positions = []
+        skipped = 0
+        account_fx = fx_unverified(account)
+        for position in account.get("positions") or []:
+            if not isinstance(position, dict):
+                skipped += 1
+                continue
+            row = position_for_analysis(account, position)
+            account_fx |= fx_unverified(row)
+            issue = position_price_issue(row)
+            if issue:
+                skipped += 1
+                row["price_available"] = False
+                row["limitations"] = sorted({*(row.get("limitations") or []), issue})
+                # A zero placeholder in the compatibility API is not a trade price.
+                for key in ("last_price", "market_value_base", "unrealized_pnl_base", "unrealized_pnl_pct"):
+                    row[key] = None
+            positions.append(row)
+        aggregate_fx |= account_fx
+        unverified_count += skipped
+        if not account_fx:
+            positions.sort(key=lambda item: float(item.get("market_value_base") or 0.0), reverse=True)
         account_payload = {
             "account_id": account.get("account_id"),
             "account_name": account.get("account_name"),
             "market": account.get("market"),
             "base_currency": account.get("base_currency"),
-            "total_equity": account.get("total_equity"),
-            "total_market_value": account.get("total_market_value"),
-            "total_cash": account.get("total_cash"),
-            "realized_pnl": account.get("realized_pnl"),
-            "unrealized_pnl": account.get("unrealized_pnl"),
-            "fx_stale": account.get("fx_stale"),
+            **_valuation_summary(account, skipped, fx_unverified=account_fx),
         }
         if include_positions:
             account_payload["positions"] = positions
         else:
             account_payload["position_count"] = len(positions)
-            account_payload["top_positions"] = positions[:top_n]
+            account_payload["top_positions"] = [] if account_fx else positions[:top_n]
         compact_accounts.append(account_payload)
 
     return {
@@ -200,12 +235,7 @@ def _compact_portfolio_snapshot(snapshot: dict, include_positions: bool = False,
         "cost_method": snapshot.get("cost_method"),
         "currency": snapshot.get("currency"),
         "account_count": snapshot.get("account_count"),
-        "total_cash": snapshot.get("total_cash"),
-        "total_market_value": snapshot.get("total_market_value"),
-        "total_equity": snapshot.get("total_equity"),
-        "realized_pnl": snapshot.get("realized_pnl"),
-        "unrealized_pnl": snapshot.get("unrealized_pnl"),
-        "fx_stale": snapshot.get("fx_stale"),
+        **_valuation_summary(snapshot, unverified_count, fx_unverified=aggregate_fx),
         "accounts": compact_accounts,
     }
 
@@ -229,27 +259,36 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
         reverse=True,
     )[:top_n]
     drawdown = risk.get("drawdown", {}) or {}
+
+    def metrics(block: dict, **values) -> dict:
+        available = block.get("available", True) is True
+        if not available:
+            values = {key: [] if isinstance(value, list) else None for key, value in values.items()}
+        return {"available": available, "reason": block.get("reason"), **values}
+
     return {
+        "data_quality": risk.get("data_quality", "ok"),
+        "limitations": risk.get("limitations", []),
         "as_of": risk.get("as_of"),
         "currency": risk.get("currency"),
         "cost_method": risk.get("cost_method"),
         "thresholds": risk.get("thresholds", {}),
-        "concentration": {
-            "alert": concentration.get("alert", False),
-            "top_weight_pct": concentration.get("top_weight_pct"),
-            "top_positions": top_positions,
-        },
+        "concentration": metrics(
+            concentration, alert=concentration.get("alert", False),
+            top_weight_pct=concentration.get("top_weight_pct"), top_positions=top_positions,
+        ),
         "drawdown": {
-            "alert": drawdown.get("alert", False),
-            "max_drawdown_pct": drawdown.get("max_drawdown_pct"),
-            "current_drawdown_pct": drawdown.get("current_drawdown_pct"),
+            **metrics(drawdown, alert=drawdown.get("alert", False),
+                      max_drawdown_pct=drawdown.get("max_drawdown_pct"),
+                      current_drawdown_pct=drawdown.get("current_drawdown_pct")),
+            "excluded_days": drawdown.get("excluded_days", 0),
             "fx_stale": drawdown.get("fx_stale", False),
         },
         "stop_loss": {
-            "near_alert": stop_loss.get("near_alert", False),
-            "triggered_count": stop_loss.get("triggered_count", 0),
-            "near_count": stop_loss.get("near_count", 0),
-            "items": stop_items,
+            **metrics(stop_loss, near_alert=stop_loss.get("near_alert", False),
+                      triggered_count=stop_loss.get("triggered_count", 0),
+                      near_count=stop_loss.get("near_count", 0), items=stop_items),
+            "unverified_count": stop_loss.get("unverified_count", 0),
         },
     }
 
@@ -584,7 +623,8 @@ def _handle_get_portfolio_snapshot(
         if include_risk:
             try:
                 risk_service = PortfolioRiskService(portfolio_service=portfolio_service)
-                risk = risk_service.get_risk_report(
+                risk = risk_service.risk_from_snapshot(
+                    snapshot,
                     account_id=account_id,
                     as_of=as_of_date,
                     cost_method=method,
@@ -602,6 +642,7 @@ def _handle_get_portfolio_snapshot(
 get_portfolio_snapshot_tool = ToolDefinition(
     name="get_portfolio_snapshot",
     description="Get portfolio snapshot summary and optional risk blocks. "
+                "Null valuations or unavailable risk blocks mean insufficient data, never zero loss. "
                 "Default returns compact summary for lower token usage; "
                 "set include_positions=true to include full position details.",
     parameters=[

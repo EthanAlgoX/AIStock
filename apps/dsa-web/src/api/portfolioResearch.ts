@@ -9,14 +9,18 @@ export type HoldingRecommendation = { category: 'increase' | 'hold_positive' | '
 export type HoldingRecommendationPoint = { session: string; createdAt: string; category: HoldingRecommendation['category']; label: string; score: number };
 export type ResearchScorePoint = { session: string; createdAt: string; category: string; label: string; score: number };
 export type HoldingPlan = { task: WorkspaceTask; schedule: WorkspaceSchedule | null; timezone: string; runAt: string };
+type PortfolioResearchRun = {
+  id: string; status: string; createdAt: string; error: string | null; currentSession: boolean;
+  staleReason?: 'position_changed' | 'method_changed' | 'session_changed' | 'unverified_snapshot' | null;
+};
 export type HoldingItem = {
   decisionBackend?: ResearchBackend; decision?: PortfolioDecision | null;
   accountId: number; accountName: string; stockName?: string | null; taskId: string | null; supported: boolean;
   position: { symbol: string; market: string; currency: string; quantity: number; avg_cost: number;
     last_price: number; unrealized_pnl_pct: number | null; price_available: boolean; price_stale: boolean;
-    price_date: string | null; price_source: string; };
+    price_date: string | null; price_source: string; data_quality?: string; limitations?: string[]; };
   alerts: string[]; schedule: WorkspaceSchedule | null;
-  run: { id: string; status: string; createdAt: string; error: string | null; currentSession: boolean } | null;
+  run: PortfolioResearchRun | null;
   brief: { name: string | null; summary: string; action: string | null; advice: string | null;
     trend: string | null; changePct: number | null; strategy: Record<string, unknown> | null;
     holdingRecommendation?: HoldingRecommendation | null; recommendationHistory?: HoldingRecommendationPoint[];
@@ -25,7 +29,7 @@ export type HoldingItem = {
 export type WatchItem = {
   decisionBackend?: ResearchBackend; decision?: PortfolioDecision | null;
   symbol: string; market: string; stockName?: string | null; taskId: string; supported: boolean; schedule: WorkspaceSchedule | null;
-  run: { id: string; status: string; createdAt: string; error: string | null; currentSession: boolean } | null;
+  run: PortfolioResearchRun | null;
   brief: { name: string | null; summary: string; score: number | null; trend: string | null; strategy: Record<string, unknown> | null;
     scoreHistory: ResearchScorePoint[]; scoreTrend: { direction: 'rising' | 'falling' | 'stable' | 'insufficient'; change: number | null; sessions: number } } | null;
 };

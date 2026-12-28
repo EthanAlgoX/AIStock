@@ -1,3 +1,5 @@
+import { agentApi, type AgentModel } from '../api/agent';
+import ResearchExecutionReceipt from '../components/agent/ResearchExecutionReceipt';
 import { RESEARCH_MARKETS, type ResearchMarket, localizedStockName } from '../utils/markets';
 import { suffixMarket, normalizeStockCode } from '../utils/stockCode';
 import { useUiLanguage } from "../contexts/UiLanguageContext";
@@ -119,6 +121,36 @@ const toggleValue = <T,>(items: T[], value: T) => (
 export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarted }: { mode: WorkspaceMode; embedded?: boolean; onRunStarted?: (run: WorkspaceRun) => void }) {
   const { translate: tx, language } = useUiLanguage();
   const copy = COPY[mode];
+  const [runModels, setRunModels] = useState<AgentModel[]>([]);
+  const [chosenModel, setChosenModel] = useState('');
+  const [codexProblem, setCodexProblem] = useState('');
+  const [checkingModel, setCheckingModel] = useState(mode === 'research');
+  useEffect(() => {
+    if (mode !== 'research') return;
+    let active = true;
+    setCheckingModel(true);
+    setCodexProblem('');
+    setRunModels([]);
+    setChosenModel('');
+    void agentApi.getStatus().then(async (status) => {
+      if (!active || status.backend !== 'codex_app_server') return;
+      if (!status.available || !status.isolationVerified || status.route !== 'chatgpt_subscription') {
+        setCodexProblem(status.message || '本机 Codex 订阅或隔离未确认，请在投研助理检查连接。');
+        return;
+      }
+      const items = (await agentApi.getModels()).filter((item) => item.provider === 'codex_app_server');
+      if (!active) return;
+      setRunModels(items);
+      if (!items.length) setCodexProblem('Codex 未返回可用模型，请在投研助理刷新连接。');
+    }).catch(() => {
+      if (active) setCodexProblem('暂时无法确认研究模型，请刷新连接后再运行。');
+    }).finally(() => { if (active) setCheckingModel(false); });
+    return () => { active = false; };
+  }, [mode]);
+  const pinnedModel = mode === 'research'
+    ? chosenModel || runModels.find(item => item.isPrimary)?.model || runModels[0]?.model
+    : undefined;
+  const modelBlocked = mode === 'research' && (checkingModel || Boolean(codexProblem));
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const sourceSession = searchParams.get("sourceSession");
@@ -339,7 +371,7 @@ export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarte
   };
 
   const runCurrentTask = async () => {
-    if (!canRun || busy) return;
+    if (!canRun || busy || modelBlocked) return;
     await startRun(async () => {
       const task = await workspaceApi.createTask({
         kind: mode,
@@ -360,7 +392,7 @@ export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarte
         },
         capabilities: effectiveCapabilities,
       });
-      const run = await workspaceApi.runTask(task.id);
+      const run = await workspaceApi.runTask(task.id, pinnedModel, task.version, task.kind);
       setRestoredRunId(run.id);
       if (mountedRef.current) onRunStarted?.(run);
       return run;
@@ -494,6 +526,18 @@ export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarte
               {workflowError && <p role="alert" className="text-sm text-warning">{tx(workflowError)}</p>}
               {!workflowsLoading && !strategyVersionId && !workflowError && <p role="alert" className="text-sm text-warning">{tx("当前市场暂无可用方法。请切换市场，或前往投研助理讨论。")}</p>}
             </div>
+            {mode === "research" && runModels.length > 0 && <div className="space-y-2 border-t border-border py-3">
+              <label className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                {tx("本次手动研究的 Codex 模型")}
+                <select disabled={busy} className="max-w-full rounded-lg border border-border bg-background px-3 py-2"
+                  value={pinnedModel} onChange={event => setChosenModel(event.target.value)}>
+                  {runModels.map(item => <option key={item.model} value={item.model}>{item.model}</option>)}
+                </select>
+              </label>
+              <p className="text-xs leading-5 text-secondary-text">{tx("正式报告与后续解读分别调用 Codex，使用订阅额度，不切换至 API。定时任务不继承本次选择。")}</p>
+            </div>}
+            {mode === "research" && checkingModel && <p role="status" className="text-sm text-secondary-text">{tx("正在确认研究模型…")}</p>}
+            {mode === "research" && codexProblem && <p role="alert" className="text-sm text-warning">{tx(codexProblem)}</p>}
             <details className="border-t border-border pt-2">
               <summary className="cursor-pointer py-2 text-sm font-medium text-foreground"><span className="inline-flex items-center gap-2"><Network className="h-4 w-4 text-secondary-text" /><span id={`${mode}-run-heading`}>{tx("专家协作与数据工具")}</span><span className="font-normal text-secondary-text">{tx("已选择")}{" "}{capabilityCount} {tx("项能力")}</span></span></summary>
               <p className="mt-2 max-w-2xl text-sm text-secondary-text">{tx("可选专家进行独立评审；不修改所选研究方法与筛选规则。")}</p>
@@ -505,7 +549,7 @@ export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarte
               <div className="flex items-start gap-2 text-xs leading-5 text-secondary-text"><Database className="mt-0.5 h-3.5 w-3.5 shrink-0" /><span>{tx("运行后保存报告与数据来源，切换页面不会中断。")}</span></div>
               <div className="flex flex-wrap justify-end gap-2">
                 <button type="button" disabled={!canRun} onClick={scheduleCurrentTask} className="btn-secondary inline-flex shrink-0 items-center justify-center gap-2 disabled:cursor-not-allowed disabled:opacity-45"><CalendarClock className="h-4 w-4" />{mode === "research" ? tx("定时分析") : tx("定时更新")}</button>
-                <button type="button" disabled={!canRun || busy} onClick={() => void runCurrentTask()} className="btn-primary inline-flex shrink-0 items-center justify-center gap-2 disabled:cursor-not-allowed disabled:opacity-45"><Play className="h-4 w-4" />{restoring ? tx("恢复运行状态…") : submitting ? tx("正在提交…") : busy ? tx("运行中…") : tx(copy.action)}</button>
+                <button type="button" disabled={!canRun || busy || modelBlocked} onClick={() => void runCurrentTask()} className="btn-primary inline-flex shrink-0 items-center justify-center gap-2 disabled:cursor-not-allowed disabled:opacity-45"><Play className="h-4 w-4" />{restoring ? tx("恢复运行状态…") : submitting ? tx("正在提交…") : busy ? tx("运行中…") : tx(copy.action)}</button>
               </div>
             </div>
           </section>
@@ -527,6 +571,7 @@ export default function AgentTaskSetupPage({ mode, embedded = false, onRunStarte
                 <div className="bg-card px-4 py-3"><span className="text-[11px] text-muted-text">{tx("预期成果")}</span><p className="mt-1 text-xs font-medium text-foreground">{mode === "research" ? "ResearchReport" : "ScreenSpec · CandidateList"}</p></div>
               </div></details>
               {runError || activeRun?.errorMessage ? <p role="alert" className="mt-3 text-xs text-danger">{tx(runError || activeRun?.errorMessage || "")}</p> : null}
+              {activeRun && <ResearchExecutionReceipt run={activeRun} />}
               {activeRun?.artifacts?.length ? <div className="mt-4 space-y-3">{visibleWorkspaceArtifacts(activeRun.artifacts).map((artifact) => <WorkflowArtifact key={artifact.id} artifact={artifact} />)}</div> : null}
               <Link to="/runs" className="mt-4 inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline">{tx("查看任务与运行")}{" "}<ArrowRight className="h-3.5 w-3.5" /></Link>
             </section>

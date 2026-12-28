@@ -74,6 +74,12 @@ class StrategyKernelExecutorService:
                 f"策略函数必须返回 {package.get('outputContract')} 契约。",
                 422,
             )
+        # Older immutable single-stock kernels omit the payload on failure.
+        # Keep their reason and still validate the complete output contract.
+        if (package.get("kind") == "builtin_python"
+                and package.get("entrypoint") == "src.strategy_kernels.single_stock_research:run"
+                and result.get("status") == "failed" and result.get("reasonCode")):
+            result.setdefault("result", None)
         self._validate_schema(package.get("outputSchema"), result, "STRATEGY_KERNEL_OUTPUT_INVALID", "输出不符合策略 Schema")
         return result
 

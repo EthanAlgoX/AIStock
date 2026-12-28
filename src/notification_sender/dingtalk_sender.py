@@ -6,9 +6,9 @@ import base64
 import urllib.parse
 import requests
 import logging
-from typing import Optional
 
 from src.config import Config
+from src.notification_sender.robot_receipt import robot_receipt
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata  # <-- 引入项目内置的切片器
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,8 @@ class DingtalkSender:
         # 预留 1000 bytes 的安全预算，用于 JSON 结构、标题和分页后缀的额外开销
         safe_max_bytes = 19000
         chunks = chunk_content_by_max_bytes(sanitized_content, max_bytes=safe_max_bytes)
+        if not chunks:
+            return False
         all_success = True
 
         for index, chunk in enumerate(chunks):
@@ -67,17 +69,16 @@ class DingtalkSender:
 
             # 4. 发送请求
             try:
-                response = requests.post(url, json=payload, headers=headers, timeout=timeout_seconds)
-                response.raise_for_status()
-                
-                result = response.json()
-                if result.get("errcode") == 0:
-                    logger.info(f"钉钉消息分段 {index + 1} 发送成功 (Chunk {index + 1} sent successfully)")
-                else:
-                    logger.error(f"钉钉消息分段 {index + 1} 发送失败 (DingTalk API error): {result}")
-                    all_success = False
-            except Exception as e:
-                logger.error(f"发送钉钉消息异常 (Failed to send DingTalk notification chunk {index + 1}): {e}")
+                response = requests.post(
+                    url, json=payload, headers=headers, timeout=timeout_seconds, allow_redirects=False,
+                )
+                receipt = robot_receipt(response, "钉钉")
+            except Exception as exc:
+                logger.error("钉钉第 %d 段推送异常: %s", index + 1, type(exc).__name__)
+                receipt = None
+            if getattr(self, "_robot_receipts", None) is not None:
+                self._robot_receipts.append(receipt)
+            if receipt is not True:
                 all_success = False
             
             if len(chunks) > 1 and index < len(chunks) - 1:

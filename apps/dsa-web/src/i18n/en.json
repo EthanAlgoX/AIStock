@@ -6449,6 +6449,7 @@
   "运行间隔必须在 5 分钟到 7 天之间。": "Choose an interval of 5 minutes to 7 days.",
   "每个周期在市场当地时间运行一次。填写 1 表示每天，2 表示每两天。": "Runs once per interval at local market time. Enter 1 for daily or 2 for every other day.",
   "删除该任务的最后一个计划时，会同时移除随计划创建的看板订阅。独立订阅和历史记录会保留。": "Removing the last plan also removes its automatic dashboard subscription. Independent subscriptions and history are kept.",
+  "未保存。按本次录入计算，{0} 可用数量为 {1}，卖出数量为 {2}，还差 {3}。请核对日期和数量。": "Entry not saved. On {0}, this entry would leave {1} available for a sale of {2}, a shortfall of {3}. Check the dates and quantities.",
   "当前持仓不能使用未来日期。请将记账日期设为 {0} 或更早。": "Current holdings cannot use a future date. Choose {0} or earlier.",
   "请输入 1 至 64 个字符的账户名称，不能只包含空格。": "Enter an account name of 1 to 64 characters, not just spaces.",
   "请输入 1 至 365 之间的整数。": "Enter a whole number between 1 and 365.",

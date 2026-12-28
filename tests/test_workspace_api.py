@@ -338,3 +338,32 @@ def test_proposal_draft_rejects_stale_edits_and_new_schedule_links(workspace_cli
     assert other["id"] != original["id"]
     assert workspace_client.get(route).json() == edited.json()
     assert workspace_client.get("/workspace/schedules").json() == [schedule]
+
+
+def test_exact_run_receipts_are_atomic_and_replayable(workspace_client):
+    """Two devices may submit the same task. Only a repeated request is a replay."""
+    def new_task():
+        return workspace_client.post("/workspace/tasks", json={
+            "kind": "screening", "name": "设备回执测试", "market": "CN", "objective": "回执测试",
+            "subject": {}, "config": {}, "capabilities": {},
+        }).json()
+    task = new_task()
+    target = f"/workspace/tasks/{task['id']}/runs"
+    first, second = "phone-abcdefgh123456", "desktop-abcdefgh123456"
+    receipt = f"/workspace/runs/receipts/{first}"
+    assert workspace_client.get(receipt).status_code == 404
+    body = {"clientRequestId": first, "expectedVersion": task["version"]}
+    with patch("src.services.workspace_service._WORKERS.submit") as queue:
+        phone = workspace_client.post(target, json=body)
+        assert phone.status_code == 202, phone.text
+        desktop = workspace_client.post(target, json={"clientRequestId": second})
+        assert desktop.json()["id"] != phone.json()["id"]
+        assert workspace_client.get(receipt).json()["id"] == phone.json()["id"]
+        assert workspace_client.post(target, json=body).json()["id"] == phone.json()["id"]
+        for mutation in ({"triggerType": "retry"}, {"expectedVersion": 7}, {"executionModel": "gpt-5"}):
+            assert workspace_client.post(target, json={**body, **mutation}).status_code == 409
+        assert workspace_client.post(f"/workspace/tasks/{new_task()['id']}/runs", json=body).status_code == 409
+        assert workspace_client.post(target, json={"expectedVersion": 7}).status_code == 409
+        assert workspace_client.post(target, json={"clientRequestId": "?"}).status_code == 422
+        assert workspace_client.post(target, json={"executionModel": "gpt-5"}).status_code == 409
+        assert queue.call_count == 2

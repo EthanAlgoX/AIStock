@@ -7,13 +7,15 @@ Provides DB access helpers for portfolio account/events/snapshot tables.
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import and_, delete, desc, func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from src.core import trading_calendar
 from src.storage import (
     DatabaseManager,
     PortfolioAccount,
@@ -711,22 +713,34 @@ class PortfolioRepository:
         close = self.get_latest_close_with_date(symbol=symbol, as_of=as_of)
         return close[0] if close is not None else None
 
-    def get_latest_close_with_date(self, symbol: str, as_of: date) -> Optional[Tuple[float, date]]:
+    def get_latest_close_with_date(
+        self, symbol: str, as_of: date, *, market: Optional[str] = None,
+    ) -> Optional[Tuple[float, date]]:
+        """Skip unfinished bars even when read after the exchange has closed."""
+        market = market or trading_calendar.get_market_for_stock(symbol)
+        query = (
+            select(StockDaily.close, StockDaily.date, StockDaily.updated_at, StockDaily.created_at)
+            .where(StockDaily.code == symbol, StockDaily.date <= as_of)
+            .order_by(desc(StockDaily.date))
+            .execution_options(yield_per=16)
+        )
         with self.db.get_session() as session:
-            row = session.execute(
-                select(StockDaily)
-                .where(
-                    and_(
-                        StockDaily.code == symbol,
-                        StockDaily.date <= as_of,
-                    )
-                )
-                .order_by(desc(StockDaily.date))
-                .limit(1)
-            ).scalar_one_or_none()
-            if row is None or row.close is None:
-                return None
-            return float(row.close), row.date
+            for close, day, updated, created in session.execute(query):
+                recorded = updated or created
+                if recorded is None or close is None or not math.isfinite(close) or close <= 0:
+                    continue
+                # save_daily_data writes datetime.now() in the host's local
+                # zone. Compare that instant with the *holding's* session.
+                written = trading_calendar.get_market_now(market, recorded.astimezone(timezone.utc))
+                if written.date() < day:
+                    continue
+                if written.date() == day and (
+                    trading_calendar.infer_market_phase(market, written) != trading_calendar.MarketPhase.POSTMARKET
+                ):
+                    # Includes crypto, whose daily bar closes at next UTC midnight.
+                    continue
+                return float(close), day
+        return None
 
     def save_fx_rate(
         self,
@@ -1055,9 +1069,69 @@ class PortfolioRepository:
         positions: Iterable[Dict[str, Any]],
         lots: Iterable[Dict[str, Any]],
         valuation_currency: str,
+        cache_today: Optional[date] = None,
     ) -> None:
-        """Atomically refresh position cache and daily snapshot in one transaction."""
-        with self.db.get_session() as session:
+        """Persist non-future daily views, keeping the latest holdings per method."""
+        today = cache_today or date.today()
+        if snapshot_date > today:
+            return  # Projections must never become historical equity observations.
+
+        # Serialize the date check with both cache writes, including when a
+        # newer replay closed the position and left no cached lots to inspect.
+        with self.portfolio_write_session() as session:
+            existing = session.execute(
+                select(PortfolioDailySnapshot).where(
+                    and_(
+                        PortfolioDailySnapshot.account_id == account_id,
+                        PortfolioDailySnapshot.snapshot_date == snapshot_date,
+                        PortfolioDailySnapshot.cost_method == cost_method,
+                    )
+                ).limit(1)
+            ).scalar_one_or_none()
+
+            if existing is None:
+                session.add(
+                    PortfolioDailySnapshot(
+                        account_id=account_id,
+                        snapshot_date=snapshot_date,
+                        cost_method=cost_method,
+                        base_currency=base_currency,
+                        total_cash=total_cash,
+                        total_market_value=total_market_value,
+                        total_equity=total_equity,
+                        unrealized_pnl=unrealized_pnl,
+                        realized_pnl=realized_pnl,
+                        fee_total=fee_total,
+                        tax_total=tax_total,
+                        fx_stale=fx_stale,
+                        payload=payload,
+                    )
+                )
+            else:
+                existing.base_currency = base_currency
+                existing.total_cash = total_cash
+                existing.total_market_value = total_market_value
+                existing.total_equity = total_equity
+                existing.unrealized_pnl = unrealized_pnl
+                existing.realized_pnl = realized_pnl
+                existing.fee_total = fee_total
+                existing.tax_total = tax_total
+                existing.fx_stale = fx_stale
+                existing.payload = payload
+                existing.updated_at = datetime.now()
+
+            if snapshot_date < today:
+                newer = session.execute(
+                    select(PortfolioDailySnapshot.id).where(
+                        PortfolioDailySnapshot.account_id == account_id,
+                        PortfolioDailySnapshot.cost_method == cost_method,
+                        PortfolioDailySnapshot.snapshot_date > snapshot_date,
+                        PortfolioDailySnapshot.snapshot_date <= today,
+                    ).limit(1)
+                ).scalar_one_or_none()
+                if newer is not None:
+                    return
+
             session.execute(
                 delete(PortfolioPosition).where(
                     and_(
@@ -1107,46 +1181,3 @@ class PortfolioRepository:
                         source_trade_id=lot.get("source_trade_id"),
                     )
                 )
-
-            existing = session.execute(
-                select(PortfolioDailySnapshot).where(
-                    and_(
-                        PortfolioDailySnapshot.account_id == account_id,
-                        PortfolioDailySnapshot.snapshot_date == snapshot_date,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                    )
-                ).limit(1)
-            ).scalar_one_or_none()
-
-            if existing is None:
-                session.add(
-                    PortfolioDailySnapshot(
-                        account_id=account_id,
-                        snapshot_date=snapshot_date,
-                        cost_method=cost_method,
-                        base_currency=base_currency,
-                        total_cash=total_cash,
-                        total_market_value=total_market_value,
-                        total_equity=total_equity,
-                        unrealized_pnl=unrealized_pnl,
-                        realized_pnl=realized_pnl,
-                        fee_total=fee_total,
-                        tax_total=tax_total,
-                        fx_stale=fx_stale,
-                        payload=payload,
-                    )
-                )
-            else:
-                existing.base_currency = base_currency
-                existing.total_cash = total_cash
-                existing.total_market_value = total_market_value
-                existing.total_equity = total_equity
-                existing.unrealized_pnl = unrealized_pnl
-                existing.realized_pnl = realized_pnl
-                existing.fee_total = fee_total
-                existing.tax_total = tax_total
-                existing.fx_stale = fx_stale
-                existing.payload = payload
-                existing.updated_at = datetime.now()
-
-            session.commit()

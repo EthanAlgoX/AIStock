@@ -1,0 +1,18 @@
+{
+  "id": "/",
+  "name": "AI Stock",
+  "short_name": "AI Stock",
+  "description": "查看投资研究、持仓和策略提醒",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#191d24",
+  "theme_color": "#191d24",
+  "icons": [
+    { "src": "/aistock-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/aistock-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/aistock-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/aistock-app.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

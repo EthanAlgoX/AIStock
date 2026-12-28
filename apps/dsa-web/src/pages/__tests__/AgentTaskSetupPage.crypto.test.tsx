@@ -7,9 +7,11 @@ import { EMPTY_RUN_STATE, useWorkspaceRunStore } from "../../stores/workspaceRun
 import type { WorkspaceTask } from "../../api/workspace";
 
 const api = vi.hoisted(() => ({
+  getStatus: vi.fn(),
   cryptoMarket: vi.fn(), loadStockIndex: vi.fn(), listStrategies: vi.fn(), getVersion: vi.fn(),
   getCapabilities: vi.fn(), listRuns: vi.fn(), getRun: vi.fn(), getDefaultTaskPlan: vi.fn(), createTask: vi.fn(), runTask: vi.fn(),
 }));
+vi.mock("../../api/agent", () => ({ agentApi: { getStatus: api.getStatus } }));
 vi.mock("../../api/crypto", () => ({ cryptoApi: { market: api.cryptoMarket } }));
 vi.mock("../../utils/stockIndexLoader", () => ({ loadStockIndex: api.loadStockIndex }));
 vi.mock("../../api/strategyWorkspace", () => ({ strategyWorkspaceApi: { listStrategies: api.listStrategies, getVersion: api.getVersion } }));
@@ -23,6 +25,7 @@ describe("crypto research selection contract", () => {
     localStorage.clear();
     localStorage.setItem("dsa.uiLanguage", "zh");
     useWorkspaceRunStore.setState({ runs: {} });
+    api.getStatus.mockResolvedValue({ backend: "litellm", available: true });
     api.loadStockIndex.mockResolvedValue({ data: [{ canonicalCode: "600519.SH", displayCode: "600519", nameZh: "贵州茅台", market: "CN", assetType: "stock", active: true }], loaded: true, fallback: false });
     api.cryptoMarket.mockResolvedValue({ assets: [{ symbol: "BTCUSDT" }, { symbol: "ETHUSDT" }], source: "Binance Spot", asOf: "2026-10-03T00:00:00Z" });
     api.listRuns.mockResolvedValue([]);

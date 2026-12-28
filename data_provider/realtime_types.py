@@ -15,6 +15,7 @@
 """
 
 import logging
+from datetime import datetime, timezone
 import time
 from threading import RLock
 from dataclasses import dataclass, field
@@ -83,6 +84,15 @@ def safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
     if f_val is not None:
         return int(f_val)
     return default
+
+
+def provider_time_iso(value: Any) -> Optional[str]:
+    """Adapter for feeds explicitly supplying epoch seconds or aware datetimes."""
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, int) and 1_000_000_000 <= value <= 9_999_999_999:
+        return datetime.fromtimestamp(value, timezone.utc).isoformat()
+    return None
 
 
 class RealtimeSource(Enum):

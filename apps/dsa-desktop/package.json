@@ -16,7 +16,7 @@
     "electron-updater": "^6.8.3"
   },
   "devDependencies": {
-    "electron": "^31.4.0",
+    "electron": "45.8.2",
     "electron-builder": "^24.13.3"
   },
   "build": {
@@ -28,6 +28,7 @@
     "afterPack": "scripts/afterPackMacos.js",
     "files": [
       "main.js",
+      "lifecycle.js",
       "preload.js",
       "renderer/**/*"
     ],

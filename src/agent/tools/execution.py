@@ -71,6 +71,7 @@ class ToolAccessContext:
     max_result_bytes: Optional[int] = None
     redact_result: bool = False
     audit_context: Dict[str, Any] = field(default_factory=dict)
+    portfolio_account_id: Optional[int] = None
 
 
 class ToolExecutionCancelled(Exception):

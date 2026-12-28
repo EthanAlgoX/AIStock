@@ -51,6 +51,8 @@ export function extractStockCodeFromMessage(message: string): string | null {
 }
 
 export function extractStockCodesFromMessage(message: string): string[] {
+  // Ignore JSON literals in pasted data without reserving actual tickers such as TRUE.
+  message = message.replace(/([:[,])\s*(?:null|true|false)(?=\s*[,}\]])/g, '$1');
   // More specific patterns first to avoid greedy \d{6} capturing inside .SH/.SZ codes
   const patterns = [
     /\b(30\d{4}\.SZ)\b/gi,

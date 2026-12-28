@@ -195,6 +195,7 @@ class PortfolioImportService:
         errors: List[str] = []
         seen_trade_uids: set[str] = set()
         seen_dedup_hashes: set[str] = set()
+        accepted: Dict[Tuple[str, str, str], List[Tuple[date, str, float]]] = {}
 
         for i, record in enumerate(records):
             try:
@@ -218,12 +219,6 @@ class PortfolioImportService:
                     if dedup_hash_to_use and dedup_hash_to_use in seen_dedup_hashes:
                         duplicate_count += 1
                         continue
-                    inserted_count += 1
-                    if trade_uid:
-                        seen_trade_uids.add(trade_uid)
-                    if dedup_hash_to_use:
-                        seen_dedup_hashes.add(dedup_hash_to_use)
-                    continue
 
                 trade_date_value = record.get("trade_date")
                 if isinstance(trade_date_value, date):
@@ -231,7 +226,7 @@ class PortfolioImportService:
                 else:
                     trade_date_obj = date.fromisoformat(str(trade_date_value))
 
-                self.portfolio_service.record_trade(
+                fields = dict(
                     account_id=account_id,
                     symbol=str(record["symbol"]),
                     trade_date=trade_date_obj,
@@ -242,6 +237,18 @@ class PortfolioImportService:
                     tax=float(record.get("tax", 0.0) or 0.0),
                     market=record.get("market"),
                     currency=record.get("currency"),
+                )
+                if dry_run:
+                    self.portfolio_service.preview_import_trade(**fields, accepted=accepted)
+                    if trade_uid:
+                        seen_trade_uids.add(trade_uid)
+                    if dedup_hash_to_use:
+                        seen_dedup_hashes.add(dedup_hash_to_use)
+                    inserted_count += 1
+                    continue
+
+                self.portfolio_service.record_trade(
+                    **fields,
                     trade_uid=trade_uid,
                     dedup_hash=dedup_hash_to_use,
                     note=(record.get("note") or "").strip() or f"csv_import:{broker_norm}",

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from contextvars import ContextVar
+import hashlib
 import json
 import math
 import threading
@@ -97,11 +98,21 @@ def holding_recommendation_trend(history):
     }
 
 
-def matching_context(portfolio, symbol, account_id=None, market=None):
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _position_revision(positions):
+    # A live quote or FX refresh must not create another lot or consume a model call.
+    return _digest(sorted((p["account_id"], p["market"], p["currency"], p["valuation_currency"],
+                           p["quantity"], p["avg_cost"], p["_lot_revision"]) for p in positions))
+
+
+def matching_context(portfolio, symbol, account_id=None, market=None, *, include_revision=False):
     """Read ledger/cache only; never introduce network I/O into task submission."""
     target = research_symbol(symbol)
     market = (market or get_market_for_stock(symbol) or "").lower()
-    snapshot = portfolio.get_portfolio_snapshot(account_id=account_id, include_realtime=False)
+    snapshot = portfolio.get_research_snapshot(account_id=account_id)
     positions = []
     for account in snapshot.get("accounts", []):
         for position in account.get("positions", []):
@@ -110,8 +121,12 @@ def matching_context(portfolio, symbol, account_id=None, market=None):
                 positions.append({"account_id": account["account_id"], **position})
     if not positions:
         return None
+    revision = _position_revision(positions) if include_revision else None
+    for position in positions:
+        position.pop("_lot_revision", None)
     # Distinct accounts retain their own cost bases; do not average currencies.
     return {**(positions[0] if len(positions) == 1 else {}), "symbol": target, "market": market, "positions": positions, "cost_method": "fifo",
+            **({"_position_revision": revision} if include_revision else {}),
             "price_available": all(p.get("price_available") for p in positions),
             "price_stale": any(p.get("price_stale") for p in positions)}
 
@@ -356,37 +371,77 @@ class PortfolioResearchService:
                 task = self.configure(account_id, symbol, {})["task"]
             return self.workspace.create_run(task["id"], trigger_type="manual")
 
+    def _method_revision(self, task):
+        """Compare the approved method, not volatile capability health or notification preferences."""
+        from src.services.workspace_service import WorkspaceError
+        bindings = task["capabilities"]
+        config = {k: v for k, v in task["config"].items() if k != "portfolioDailyNotify"}
+        config.setdefault("decisionBackend", "llm")
+        method = config.get("methodSnapshot") or task.get("runContext", {}).get("methodSnapshot")
+        catalog = task.get("capabilitySnapshot")
+        if not method and bindings["skillIds"]:
+            try:
+                method = self.workspace._method_snapshot(bindings["skillIds"])
+            except WorkspaceError:
+                return None  # A removed live Skill cannot validate a prior run.
+        if catalog is None and (bindings["expertIds"] or bindings["expertTeamIds"]):
+            catalog = self.workspace._capability_snapshot(bindings)
+        return _digest([task["market"], task["subject"], task["objective"], config, bindings,
+                        method or {"skills": []}, (catalog or {}).get("experts", []),
+                        (catalog or {}).get("expertTeams", [])])
+
+    @staticmethod
+    def _stale_reason(snapshot, revision, effective):
+        previous = snapshot.get("portfolioRevision")
+        if not isinstance(previous, dict) or not previous.get("method"):
+            return "unverified_snapshot"
+        if previous.get("position") != revision.get("position"):
+            return "position_changed"
+        if previous["method"] != revision["method"]:
+            return "method_changed"
+        if snapshot.get("portfolioSession") != effective:
+            return "session_changed"
+        return None
+
     def prepare_run(self, task, trigger_type):
         """Re-read inventory each day; closed positions must never keep consuming LLM calls."""
         from src.services.workspace_service import WorkspaceError
         binding = task["config"].get("portfolioHolding")
         watch = task["config"].get("portfolioWatch")
         symbol = str(task.get("subject", {}).get("stock") or task.get("subject", {}).get("stockCode") or "")
-        context = None if watch else matching_context(self.portfolio, symbol, binding["accountId"] if binding else None, task["market"])
+        context = None if watch else matching_context(
+            self.portfolio, symbol, binding["accountId"] if binding else None, task["market"],
+            include_revision=bool(binding),
+        )
         if binding and not context:
             for schedule in self.workspace.list_schedules():
                 if schedule["taskId"] == task["id"] and schedule["enabled"]:
                     self.workspace.update_schedule(schedule["id"], {"enabled": False})
             raise WorkspaceError("holding_closed", "该持仓已清仓，自动研究已暂停。", 409)
         if binding or watch:
-            # Dedupe both manual double-clicks and scheduler overlap, including
-            # completed-session reuse on weekends/holidays. Failed runs may retry.
+            task["portfolioRevision"] = {
+                "position": context.pop("_position_revision") if binding else None,
+                "method": self._method_revision(task),
+            }
+            # Only the newest attempt is a candidate. An older match behind a failed
+            # or different run would leave the dashboard linked to the wrong report.
+            task["portfolioSession"] = self._research_session(task["market"], task["config"].get("decisionBackend", "llm"))
             with self.workspace.db.get_session() as session:
-                rows = session.execute(select(WorkspaceRunRecord).where(WorkspaceRunRecord.task_id == task["id"])
-                                       .order_by(WorkspaceRunRecord.created_at.desc()).limit(30)).scalars().all()
-                effective = self._research_session(task["market"], task["config"].get("decisionBackend", "llm"))
-                import json
-                for row in rows:
-                    if row.status in {"queued", "running"}:
-                        return context if binding else None, row.id
-                    if (trigger_type == "schedule" and row.status == "completed"
-                            and json.loads(row.task_snapshot_json).get("portfolioSession") == effective
-                            and json.loads(row.task_snapshot_json).get("config", {}).get("decisionBackend", "llm") == task["config"].get("decisionBackend", "llm")):
-                        return context if binding else None, row.id
-                task["portfolioSession"] = effective
+                row = session.scalar(select(WorkspaceRunRecord).where(
+                    WorkspaceRunRecord.task_id == task["id"]
+                ).order_by(WorkspaceRunRecord.created_at.desc(), WorkspaceRunRecord.id.desc()).limit(1))
+                if row and (row.status in {"queued", "running"} or (trigger_type == "schedule" and row.status == "completed")):
+                    if not self._stale_reason(json.loads(row.task_snapshot_json), task["portfolioRevision"], task["portfolioSession"]):
+                        return context, row.id
         return (None if watch else context), None
 
-    def _watch_history(self, task_id):
+    def _latest_run_id(self, task_id):
+        with self.workspace.db.get_session() as session:
+            return session.scalar(select(WorkspaceRunRecord.id).where(
+                WorkspaceRunRecord.task_id == task_id
+            ).order_by(WorkspaceRunRecord.created_at.desc(), WorkspaceRunRecord.id.desc()).limit(1))
+
+    def _watch_history(self, task_id, revision=None):
         with self.workspace.db.get_session() as session:
             rows = session.execute(select(WorkspaceRunRecord).where(WorkspaceRunRecord.task_id == task_id, WorkspaceRunRecord.status == "completed").order_by(WorkspaceRunRecord.created_at.desc()).limit(90)).scalars().all()
             artifacts = session.execute(select(WorkspaceArtifactRecord).where(WorkspaceArtifactRecord.run_id.in_([row.id for row in rows]), WorkspaceArtifactRecord.artifact_type == "ResearchReport")).scalars().all() if rows else []
@@ -394,13 +449,16 @@ class PortfolioResearchService:
         reports = {artifact.run_id: json.loads(artifact.content_json) for artifact in artifacts}
         points = {}
         for row in rows:
+            snapshot = json.loads(row.task_snapshot_json)
+            if revision is not None and snapshot.get("portfolioRevision") != revision:
+                continue
             content = reports.get(row.id, {})
             report = content.get("result", {}).get("report", {}) if isinstance(content, dict) else {}
             score = normalize_score(report.get("summary", {}).get("sentiment_score")) if isinstance(report, dict) else None
             if score is None:
                 continue
             created_at = row.created_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-            session_key = json.loads(row.task_snapshot_json).get("portfolioSession") or created_at
+            session_key = snapshot.get("portfolioSession") or created_at
             priority = 2 if row.trigger_type == "manual" else 1 if row.trigger_type == "schedule" else 0
             if session_key in points and points[session_key]["_priority"] > priority:
                 continue
@@ -408,12 +466,46 @@ class PortfolioResearchService:
         return [{key: value for key, value in point.items() if key != "_priority"}
                 for point in list(points.values())[-30:]]
 
+    def is_current_run(self, run_id, snapshot, *, notifying=False):
+        """Re-check the binding, method, subscription and current lots just before dispatch."""
+        from src.services.workspace_service import WorkspaceError
+        try:
+            task = self.workspace.get_task(snapshot["id"])
+            config = task["config"]
+            if not task["enabled"]:
+                return False
+            if notifying:
+                if task["version"] != snapshot.get("version") or not config.get("portfolioDailyNotify"):
+                    return False
+                schedules = [s for s in self.workspace.list_schedules() if s["taskId"] == task["id"]]
+                if schedules and not any(s["enabled"] for s in schedules):
+                    return False
+            binding = config.get("portfolioHolding")
+            position = None
+            if binding:
+                context = matching_context(self.portfolio, binding["symbol"], binding["accountId"],
+                                           task["market"], include_revision=True)
+                if not context:
+                    return False
+                position = context["_position_revision"]
+            elif not config.get("portfolioWatch"):
+                return False
+            revision = {"position": position, "method": self._method_revision(task)}
+            effective = self._research_session(task["market"], config.get("decisionBackend", "llm"))
+            return (not self._stale_reason(snapshot, revision, effective)
+                    and self._latest_run_id(task["id"]) == run_id)
+        except (WorkspaceError, ValueError):
+            return False
+
     def notify_scheduled_brief(self, run_id, task):
         """Deliver a completed scheduled holding/watch brief without affecting the run."""
         if not task.get("config", {}).get("portfolioDailyNotify"):
             return False
         run = self.workspace.get_run(run_id)
-        if run.get("triggerType") != "schedule":
+        if run.get("triggerType") != "schedule" or run.get("status") != "completed":
+            return False
+        task = run.get("taskSnapshot") or {}
+        if not task.get("id") or not task.get("config", {}).get("portfolioDailyNotify"):
             return False
         if task.get('config', {}).get('decisionBackend') == 'jev':
             decision = self._decision(run)
@@ -421,6 +513,8 @@ class PortfolioResearchService:
                 return False
             from src.notification import NotificationService
             from src.services.portfolio_jev_service import decision_notification
+            if not self.is_current_run(run_id, task, notifying=True):
+                return False
             return bool(NotificationService().send_with_results(
                 decision_notification(decision, task.get('config', {}).get('reportLanguage', 'en')),
                 email_stock_codes=[decision['symbol']], route_type='report', severity='info',
@@ -447,9 +541,11 @@ class PortfolioResearchService:
         if watch:
             lines.extend(["", "该标的为关注股票，未读取持仓数据，也不提供持仓操作建议。"])
         from src.notification import NotificationService
+        if not report or not self.is_current_run(run_id, task, notifying=True):
+            return False
         return bool(NotificationService().send_with_results("\n".join(lines), email_stock_codes=[symbol], route_type="report", severity="info", dedup_key=f"portfolio-brief:{run_id}").success)
 
-    def _recommendation_history(self, task_id):
+    def _recommendation_history(self, task_id, revision=None):
         """Read completed artifacts only; never feed this series into research."""
         with self.workspace.db.get_session() as session:
             rows = session.execute(
@@ -473,6 +569,8 @@ class PortfolioResearchService:
             if not isinstance(recommendation, dict) or _number(recommendation.get("score")) is None:
                 continue
             snapshot = json.loads(row.task_snapshot_json)
+            if revision is not None and snapshot.get("portfolioRevision") != revision:
+                continue
             created_at = row.created_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
             session_key = snapshot.get("portfolioSession") or created_at
             # One point per effective trading day. Manual review is a deliberate
@@ -500,9 +598,23 @@ class PortfolioResearchService:
             return str(SimulationPortfolioService._last_closed(market.upper()))
         return str(get_effective_trading_date(market.lower()))
 
-    def _current_session(self, run, market, backend):
-        return bool(run and run['taskSnapshot'].get('config', {}).get('decisionBackend', 'llm') == backend
-                    and run['taskSnapshot'].get('portfolioSession') == self._research_session(market, backend))
+    def _dashboard_run(self, task, positions=None):
+        run_id = self._latest_run_id(task["id"]) if task else None
+        if not run_id:
+            return None, None, None
+        latest = self.workspace.get_run(run_id)
+        revision = {"position": _position_revision(positions) if positions else None,
+                    "method": self._method_revision(task)}
+        try:
+            effective = self._research_session(task["market"], task["config"].get("decisionBackend", "llm"))
+            reason = self._stale_reason(latest["taskSnapshot"], revision, effective)
+        except ValueError:
+            reason = "unverified_snapshot"
+        status = {"id": run_id, "status": latest["status"], "createdAt": latest["createdAt"],
+                  "error": latest.get("errorMessage"), "currentSession": reason is None, "staleReason": reason}
+        # Keep the link for auditing. Never project artifacts from an old or unfinished run.
+        current = latest if not reason and latest["status"] == "completed" else None
+        return status, current, revision
 
     @staticmethod
     def _decision(run):
@@ -512,22 +624,22 @@ class PortfolioResearchService:
                      if a['type'] == 'PortfolioDecision' and isinstance(a.get('content'), dict)), None)
 
     def dashboard(self, refresh=False):
-        snapshot = self.portfolio.get_portfolio_snapshot(include_realtime=refresh)
+        snapshot = self.portfolio.get_research_snapshot(include_realtime=refresh)
         tasks = self.workspace.list_tasks("research")
         schedules = self.workspace.list_schedules()
         result = []
         for account in snapshot["accounts"]:
+            grouped = {}
+            for p in account["positions"]:
+                grouped.setdefault((research_symbol(p["symbol"]), p["market"]), []).append(
+                    {"account_id": account["account_id"], **p}
+                )
             for position in account["positions"]:
+                position.pop("_lot_revision")
                 binding = {"accountId": account["account_id"], "symbol": research_symbol(position["symbol"])}
-                task = next((t for t in tasks if t["config"].get("portfolioHolding") == binding), None)
-                latest = None
-                if task:
-                    with self.workspace.db.get_session() as session:
-                        row = session.execute(select(WorkspaceRunRecord).where(WorkspaceRunRecord.task_id == task["id"])
-                                              .order_by(WorkspaceRunRecord.created_at.desc()).limit(1)).scalar_one_or_none()
-                        run_id = row.id if row else None
-                    if run_id:
-                        latest = self.workspace.get_run(run_id)
+                task = next((t for t in tasks if t["config"].get("portfolioHolding") == binding
+                             and t["market"].lower() == position["market"]), None)
+                status, latest, revision = self._dashboard_run(task, grouped[(binding["symbol"], position["market"])])
                 report = None
                 diagnostic_summary = None
                 recommendation = None
@@ -554,10 +666,9 @@ class PortfolioResearchService:
                             if isinstance(conclusion, dict):
                                 interpretation = _brief_text(conclusion.get("conclusion")) or interpretation
                 rules = task["config"].get("portfolioRules", DEFAULT_RULES) if task else DEFAULT_RULES
-                recommendation_history = self._recommendation_history(task["id"]) if task else []
+                recommendation_history = self._recommendation_history(task["id"], revision) if report else []
                 # Daily movement belongs to the research quote, not today's cached price.
-                report_current = self._current_session(latest, position["market"], task["config"].get("decisionBackend", "llm") if task else "llm")
-                alerts = portfolio_alerts(position, rules, meta.get("change_pct") if report_current else None)
+                alerts = portfolio_alerts(position, rules, meta.get("change_pct"))
                 backend = task['config'].get('decisionBackend', 'llm') if task else 'llm'
                 decision = self._decision(latest) if backend == 'jev' else None
                 if backend == 'jev':
@@ -567,8 +678,7 @@ class PortfolioResearchService:
                                "position": position, "taskId": task["id"] if task else None,
                                "schedule": next((s for s in schedules if task and s["taskId"] == task["id"]), None),
                                "alerts": alerts, "supported": position["market"] in MARKETS,
-                               "run": ({"id": latest["id"], "status": latest["status"], "createdAt": latest["createdAt"],
-                                        "error": latest.get("errorMessage"), "currentSession": report_current} if latest else None),
+                               "run": status,
                                "brief": ({"name": meta.get("stock_name"), "summary": interpretation or _brief_text(summary.get("analysis_summary")),
                                           "action": "" if interpretation else _brief_text(summary.get("action")),
                                           "advice": "" if interpretation else _brief_text(summary.get("operation_advice")),
@@ -583,13 +693,7 @@ class PortfolioResearchService:
             binding = task["config"].get("portfolioWatch")
             if not isinstance(binding, dict):
                 continue
-            latest = None
-            with self.workspace.db.get_session() as session:
-                row = session.execute(select(WorkspaceRunRecord).where(WorkspaceRunRecord.task_id == task["id"])
-                                      .order_by(WorkspaceRunRecord.created_at.desc()).limit(1)).scalar_one_or_none()
-                run_id = row.id if row else None
-            if run_id:
-                latest = self.workspace.get_run(run_id)
+            status, latest, revision = self._dashboard_run(task)
             report = None
             interpretation = ""
             if latest:
@@ -600,7 +704,7 @@ class PortfolioResearchService:
                         interpretation = _brief_text(artifact["content"].get("conclusion")) or interpretation
             summary = report.get("summary", {}) if isinstance(report, dict) and isinstance(report.get("summary"), dict) else {}
             meta = report.get("meta", {}) if isinstance(report, dict) and isinstance(report.get("meta"), dict) else {}
-            history = self._watch_history(task["id"])
+            history = self._watch_history(task["id"], revision) if report else []
             market = task["market"].lower()
             backend = task['config'].get('decisionBackend', 'llm')
             decision = self._decision(latest) if backend == 'jev' else None
@@ -609,8 +713,7 @@ class PortfolioResearchService:
             watches.append({"decisionBackend": backend, "decision": decision, "symbol": binding["symbol"], "market": market, "stockName": get_index_stock_name(binding["symbol"]) or meta.get("stock_name"),
                             "taskId": task["id"], "supported": market in MARKETS,
                             "schedule": next((s for s in schedules if s["taskId"] == task["id"]), None),
-                            "run": ({"id": latest["id"], "status": latest["status"], "createdAt": latest["createdAt"], "error": latest.get("errorMessage"),
-                                     "currentSession": self._current_session(latest, market, backend)} if latest else None),
+                            "run": status,
                             "brief": ({"name": meta.get("stock_name"), "summary": interpretation or _brief_text(summary.get("analysis_summary")),
                                        "score": normalize_score(summary.get("sentiment_score")), "trend": _brief_text(summary.get("trend_prediction")),
                                        "strategy": report.get("strategy"), "scoreHistory": history,

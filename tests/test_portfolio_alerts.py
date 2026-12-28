@@ -74,6 +74,8 @@ def _risk_report():
             "top_positions": [{"symbol": "AAPL", "weight_pct": 42.5}],
         },
         "drawdown": {
+            "available": True,
+            "excluded_days": 1,
             "series_points": 5,
             "current_drawdown_pct": 5.0,
             "max_drawdown_pct": 20.0,
@@ -139,6 +141,71 @@ class PortfolioAlertsTestCase(unittest.TestCase):
         self.assertEqual(diagnostics["current_drawdown_pct"], 5.0)
         self.assertEqual(diagnostics["max_drawdown_pct"], 20.0)
         self.assertTrue(diagnostics["fx_stale"])
+
+    def test_unverified_portfolio_metrics_never_trigger_or_report_a_zero_observation(self) -> None:
+        for key in ("stop_loss", "concentration", "drawdown"):
+            with self.subTest(key=key):
+                report = _risk_report()
+                # An old numeric value or alert flag must not override availability.
+                report[key].update(available=False, reason="price_unverified")
+                result = evaluate_portfolio_risk_alert(
+                    _risk_rule("portfolio_" + key), risk_service=FakeRiskService(report),
+                )
+                self.assertFalse(result["triggered"])
+                self.assertEqual(result["record_status"], "skipped")
+                self.assertIsNone(result["observed_value"])
+                diagnostics = json.loads(result["diagnostics"])
+                self.assertFalse(diagnostics["data_available"])
+                self.assertEqual(diagnostics["reason"], "price_unverified")
+
+    def test_unverified_fx_does_not_trigger_or_clear_converted_alerts(self) -> None:
+        for flag in (False, True):
+            for name in ("concentration", "drawdown"):
+                with self.subTest(name=name, flag=flag):
+                    report = _risk_report()
+                    report["limitations"] = ["fx_unverified"]
+                    report[name].update(alert=flag)
+                    risk = FakeRiskService(report)
+                    result = evaluate_portfolio_risk_alert(_risk_rule("portfolio_" + name), risk_service=risk)
+                    self.assertFalse(result["triggered"])
+                    self.assertEqual(result["record_status"], "skipped")
+                    self.assertIsNone(result["observed_value"])
+                    self.assertIsNone(result["threshold"])
+                    diag = json.loads(result["diagnostics"])
+                    self.assertEqual(diag["reason"], "fx_unverified")
+                    self.assertTrue(diag["fx_stale"])
+                    self.assertFalse(diag["price_stale"])
+                    self.assertFalse(diag["data_available"])
+                    loss = evaluate_portfolio_risk_alert(_risk_rule("portfolio_stop_loss"), risk_service=risk)
+                    self.assertTrue(loss["triggered"])
+
+    def test_history_with_stale_fx_can_confirm_a_known_breach_but_not_clear_one(self) -> None:
+        report = _risk_report()
+        risk = FakeRiskService(report)
+        rule = _risk_rule("portfolio_drawdown")
+        self.assertTrue(evaluate_portfolio_risk_alert(rule, risk_service=risk)["triggered"])
+        report["drawdown"]["alert"] = False
+        result = evaluate_portfolio_risk_alert(rule, risk_service=risk)
+        self.assertEqual(result["record_status"], "skipped")
+        self.assertEqual(json.loads(result["diagnostics"])["excluded_days"], 1)
+        self.assertIsNone(result["observed_value"])
+
+    def test_partial_stop_loss_can_trigger_on_verified_prices_but_cannot_clear_unknown_positions(self) -> None:
+        report = _risk_report()
+        block = report["stop_loss"]
+        block.update(available=True, unverified_count=1, triggered_count=0, near_count=1,
+                     items=[block["items"][1]])
+        risk = FakeRiskService(report)
+        near = evaluate_portfolio_risk_alert(_risk_rule("portfolio_stop_loss"), risk_service=risk)
+        self.assertTrue(near["triggered"])
+        self.assertEqual(near["observed_value"], 8.5)
+        self.assertEqual(json.loads(near["diagnostics"])["unverified_count"], 1)
+        breach = evaluate_portfolio_risk_alert(
+            _risk_rule("portfolio_stop_loss", parameters={"mode": "breach"}), risk_service=risk,
+        )
+        self.assertFalse(breach["triggered"])
+        self.assertEqual(breach["record_status"], "skipped")
+        self.assertIsNone(breach["observed_value"])
 
     def test_price_stale_triggers_on_stale_or_missing_position_price(self) -> None:
         snapshot = {

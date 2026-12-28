@@ -520,6 +520,10 @@ def _build_portfolio_block(artifacts: PipelineAnalysisArtifacts) -> Optional[Ana
     elif price_stale is True:
         status = ContextFieldStatus.STALE
         warnings.append("portfolio_price_stale")
+    if "fx_unverified" in (context.get("limitations") or []):
+        if status == ContextFieldStatus.AVAILABLE:
+            status = ContextFieldStatus.PARTIAL
+        warnings.append("portfolio_fx_unverified")
 
     item_status = status if status != ContextFieldStatus.AVAILABLE else ContextFieldStatus.AVAILABLE
     exposed_keys = (
@@ -529,6 +533,7 @@ def _build_portfolio_block(artifacts: PipelineAnalysisArtifacts) -> Optional[Ana
         "symbol",
         "market",
         "currency",
+        "valuation_currency",
         "quantity",
         "avg_cost",
         "total_cost",

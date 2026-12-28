@@ -19,9 +19,13 @@ from src.agent.codex_app_server_transport import (
     ToolCallRecord,
     build_hardened_command,
 )
+from src.agent.codex_capabilities import (
+    host_codex_allowed, list_models, safe_model, subscription, verify_isolation,
+)
 from src.agent.codex_tool_process import MAX_TOOL_RESULT_BYTES
 from src.agent.stream_events import stream_event
 from src.agent.tool_surface import ToolSurface
+from src.agent.tools import codex_portfolio
 from src.agent.tools.execution import ToolAccessContext, redact_diagnostic_value
 from src.llm.usage import should_persist_usage_telemetry
 from src.storage import persist_llm_usage
@@ -40,7 +44,13 @@ _NO_STOCK_SCOPE_INSTRUCTION = (
 )
 
 _PUBLIC_ERROR_MESSAGES = {
+    "portfolio_scope_required": "请指定一个账户，例如“账户 #12”。查询历史持仓时，请写明一个完整日期，例如“截至 2026年5月18日”或“2026-05-18”。",
+    "startup_permission_denied": "系统权限阻止了本机 Codex 启动，本次未发起模型请求。",
     "command_not_found": "运行 DSA 的设备找不到 Codex，请前往 Agent 设置检查安装和 PATH。",
+    "subscription_required": "未确认 Codex 使用 ChatGPT 订阅通道，本次任务已停止，不会改用 API。",
+    "usage_limit": "本次 Codex 订阅或会话额度已用尽。请核对额度后再试，未切换到 API。",
+    "rate_limit": "Codex 请求频率受限，请稍后手动重试。未切换到 API。",
+    "model_unavailable": "所选模型在当前 Codex 连接中不可用，请刷新模型后重试。",
     "login_required": "Codex 尚未登录，请在运行 DSA 的设备上完成登录后重试。",
     "capability_unsupported": "当前 Codex 安装不满足问股所需能力，请前往 Agent 设置查看运行状态。",
     "unsupported_agent_arch": "Codex 本地 Agent 当前只支持单 Agent 问股。",
@@ -94,10 +104,17 @@ class CodexAgentBackend(AgentBackend):
         if request.cancel_event is not None and request.cancel_event.is_set():
             return self._error_result(request, "cancelled", "Agent request was cancelled", total_steps=0)
 
+        account_id = codex_portfolio.selected_account(request.user_message, request.capability_manifest)
+        day = codex_portfolio.selected_day(request.user_message) if account_id else None
+        if (request.capability_manifest or {}).get("toolIds") == [codex_portfolio.NAME] and not day:
+            return self._error_result(request, "portfolio_scope_required", "Missing portfolio scope", total_steps=0)
+
         if request.progress_callback:
             request.progress_callback(stream_event("thinking", step=1, message="正在连接 Codex…"))
 
         tool_context = ToolAccessContext(
+            portfolio_account_id=account_id if day else None,
+            time_range={"as_of": day} if day else None,
             stock_scope=request.stock_scope,
             backend=self.backend_id,
             session_id=request.session_id,
@@ -124,7 +141,15 @@ class CodexAgentBackend(AgentBackend):
                     )
                 )
 
+        diagnostics = {
+            "requested_model": safe_model(request.model) or None,
+            "account_type": "unknown",
+            "route": "unknown",
+            "isolation_verified": False,
+        }
         try:
+            if not host_codex_allowed():
+                raise CodexAppServerError("capability_unsupported", "Local Codex unavailable")
             command = build_hardened_command(
                 timeout=remaining_timeout(),
                 deadline=deadline,
@@ -141,6 +166,13 @@ class CodexAgentBackend(AgentBackend):
                 max_tool_calls=request.max_steps,
             ) as client:
                 client.request_timeout = remaining_timeout()
+                account = subscription(client)
+                diagnostics.update(account_type=account.account_type, route=account.route)
+                account.require_native()
+                if request.model is not None and (
+                    not safe_model(request.model) or request.model not in list_models(client)
+                ):
+                    raise CodexAppServerError("model_unavailable", "Model not available")
                 tool_names = [
                     item["name"]
                     for item in self.tool_surface.list_tools(
@@ -148,13 +180,18 @@ class CodexAgentBackend(AgentBackend):
                         cancellation_safe_only=True,
                     )
                 ]
-                if not tool_names:
+                explicitly_empty = (request.capability_manifest or {}).get("toolIds") == []
+                if codex_portfolio.NAME in tool_names and tool_context.portfolio_account_id is None:
+                    tool_names.remove(codex_portfolio.NAME)
+                if explicitly_empty:
+                    tool_names = []
+                elif not tool_names:
                     raise CodexAppServerError(
                         "capability_unsupported",
                         "No cancellation-safe DSA tools are available to Codex",
                     )
                 developer_instructions = request.system_prompt
-                if request.stock_scope is None:
+                if request.stock_scope is None and tool_names:
                     developer_instructions = (
                         f"{developer_instructions}\n\n{_NO_STOCK_SCOPE_INSTRUCTION}"
                     )
@@ -162,14 +199,11 @@ class CodexAgentBackend(AgentBackend):
                     tool_names=tool_names,
                     base_instructions=_BASE_INSTRUCTIONS,
                     developer_instructions=developer_instructions,
+                    model=request.model,
                 )
                 client.request_timeout = remaining_timeout()
-                isolation = client.inspect_external_tool_isolation(thread_id)
-                if not isolation.get("passed"):
-                    raise CodexAppServerError(
-                        "capability_unsupported",
-                        "Codex external tool isolation check failed",
-                    )
+                verify_isolation(client, thread_id, request.model)
+                diagnostics["isolation_verified"] = True
                 client.request_timeout = remaining_timeout()
                 client.inject_history(thread_id, request.history_messages)
                 if request.progress_callback:
@@ -193,20 +227,14 @@ class CodexAgentBackend(AgentBackend):
                     for record in client.tool_calls
                     if record.turn_id == turn.turn_id
                 ]
-                diagnostics = {
-                    "permission_profile": PERMISSION_PROFILE,
-                    "active_permission_profile": client.thread_metadata(thread_id).get(
-                        "active_permission_profile"
-                    ),
-                    "external_tool_isolation": isolation,
-                    "stderr_preview": client.stderr_preview,
-                }
+                diagnostics["permission_profile"] = PERMISSION_PROFILE
         except CodexAppServerError as exc:
             code = self._normalize_error_code(exc.code)
             return self._error_result(
                 request,
                 code,
-                str(exc),
+                code,
+                diagnostics=diagnostics,
                 total_steps=1 if exc.turn_started else 0,
             )
         except OSError:
@@ -217,10 +245,20 @@ class CodexAgentBackend(AgentBackend):
                 total_steps=0,
             )
 
-        model = turn.model or "Codex"
+        model = safe_model(turn.model)
+        diagnostics["model_source"] = getattr(turn, "model_source", "unknown")
         usage = turn.usage
         if usage and should_persist_usage_telemetry(usage):
             persist_llm_usage(usage, model, call_type="agent")
+        # A provider can reroute after thread/start. Never publish that answer as
+        # the pinned model's work. Keep the usage and the actual receipt for audit.
+        if request.model is not None and (model != request.model or getattr(turn, "rerouted", False)):
+            return AgentRunResult(
+                success=False, model=model, backend=self.backend_id, usage=usage,
+                diagnostics={**diagnostics, "model_changed": True}, total_steps=1,
+                tool_calls_log=tool_calls_log, error_code="model_unavailable",
+                error_message="Codex 未按指定模型完成本轮请求，结果未采用。请核对模型和用量。",
+            )
         if request.progress_callback:
             request.progress_callback(stream_event("generating", step=1, message="正在整理分析结果…"))
         messages = [
@@ -257,12 +295,13 @@ class CodexAgentBackend(AgentBackend):
         message: str,
         *,
         total_steps: int,
+        diagnostics: Optional[dict] = None,
     ) -> AgentRunResult:
         internal_message = redact_diagnostic_value(message, limit=500)
         return AgentRunResult(
             success=False,
             backend=self.backend_id,
-            diagnostics={"internal_error": internal_message},
+            diagnostics={**(diagnostics or {}), "internal_error": internal_message},
             error_code=code,
             error_message=_PUBLIC_ERROR_MESSAGES.get(code, _DEFAULT_PUBLIC_ERROR_MESSAGE),
             total_steps=total_steps,

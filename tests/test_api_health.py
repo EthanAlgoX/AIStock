@@ -34,6 +34,24 @@ class HealthEndpointTestCase(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertIn("timestamp", body)
 
+    def test_desktop_launch_id_only_on_desktop_probe_and_never_reflected(self):
+        header = "X-DSA-Desktop-Health"
+        marker = "a" * 32
+        for mode, configured in (("true", marker), ("false", marker), ("true", "invalid\nvalue"), ("true", "")):
+            with self.subTest(mode=mode, configured=configured), patch.dict("os.environ", {
+                "DSA_DESKTOP_MODE": mode, "DSA_DESKTOP_HEALTH_ID": configured,
+            }):
+                client = TestClient(create_app(static_dir=Path(self._temp_dir.name)))
+            for path in ("/api/health", "/health", "/api/v1/health"):
+                response = client.get(path, headers={header: "b" * 32})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["status"], "ok")
+                if path == "/api/health" and mode == "true" and configured == marker:
+                    self.assertEqual(response.headers.get(header), marker)
+                    self.assertEqual(response.headers.get("cache-control"), "no-store")
+                else:
+                    self.assertNotIn(header, response.headers)
+
     def test_root_health_returns_200(self):
         resp = self.client.get("/health")
         self.assertEqual(resp.status_code, 200)

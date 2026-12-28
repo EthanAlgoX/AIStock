@@ -13,10 +13,11 @@ const index = [
   { market: 'US', canonicalCode: 'AAPL.US', displayCode: 'AAPL', nameZh: '苹果', nameEn: 'Apple' },
 ];
 
-async function enter(market: string, symbol: string) {
+async function enter(market: string, symbol: string, sell = false) {
   render(<UiLanguageProvider><HoldingEntryForm onSaved={vi.fn()} /></UiLanguageProvider>);
   await waitFor(() => expect(screen.getByRole('button', { name: 'Save record' })).toBeEnabled());
   fireEvent.change(screen.getByLabelText('Stock market'), { target: { value: market } });
+  if (sell) fireEvent.change(screen.getByLabelText('Record type'), { target: { value: 'sell' } });
   fireEvent.change(screen.getByLabelText(/^Stock code or name/), { target: { value: symbol } });
   fireEvent.change(screen.getByLabelText('Shares'), { target: { value: '10' } });
   fireEvent.change(screen.getByLabelText(/Price \/ opening cost per share/), { target: { value: '100' } });
@@ -41,9 +42,55 @@ describe('holding stock code contract', () => {
     await waitFor(() => expect(mocks.createTrade).toHaveBeenCalledWith(expect.objectContaining({ market, symbol })));
     expect(mocks.createAccount).not.toHaveBeenCalled();
   });
+  it('shows the affected later sale and its exact shortfall without floating point noise', async () => {
+    mocks.createTrade.mockRejectedValue({ response: { status: 409, data: {
+      error: 'portfolio_oversell', message: 'Oversell detected',
+      detail: { trade_date: '2026-01-08', requested_quantity: 15.3, available_quantity: 10.1 },
+    } } });
+    await enter('cn', '600519', true);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'On 2026-01-08, this entry would leave 10.1 available for a sale of 15.3, a shortfall of 5.2.',
+    );
+    expect(screen.getByLabelText('Shares')).toHaveValue(10);
+    expect(mocks.createTrade).toHaveBeenCalledTimes(1);
+  });
+  it('keeps the generic error for an incomplete or inconsistent conflict', async () => {
+    mocks.createTrade.mockRejectedValue({ response: { status: 409, data: {
+      error: 'portfolio_oversell', message: 'Oversell detected',
+      detail: { trade_date: '2026-02-30', requested_quantity: 1, available_quantity: 2 },
+    } } });
+    await enter('cn', '600519', true);
+    const alert = await screen.findByRole('alert');
+    expect(alert).not.toHaveTextContent('2026-02-30');
+    expect(alert).not.toHaveTextContent('shortfall');
+  });
   it('accepts qualified codes before the index loads', async () => {
     mocks.index.mockReturnValue([]); await enter('cn', '000001.SZ');
     await waitFor(() => expect(mocks.createTrade).toHaveBeenCalledWith(expect.objectContaining({ symbol: '000001' })));
+  });
+  it('shows the base quantity and quote price for spot pairs without changing the recorded trade', async () => {
+    render(<UiLanguageProvider><HoldingEntryForm onSaved={vi.fn()} /></UiLanguageProvider>);
+    const save = screen.getByRole('button', { name: 'Save record' });
+    await waitFor(() => expect(save).toBeEnabled());
+    const market = screen.getByLabelText('Stock market');
+    fireEvent.change(market, { target: { value: 'crypto' } });
+    const symbol = screen.getByLabelText('Spot pair');
+    expect(screen.getByLabelText('Quantity')).toBeVisible();
+    expect(screen.queryByLabelText('Shares')).toBeNull();
+    fireEvent.change(symbol, { target: { value: 'btcusdt' } });
+    expect(screen.getByLabelText('Quantity · BTC')).toBeVisible();
+    fireEvent.change(symbol, { target: { value: 'ethusdt' } });
+    expect(screen.queryByLabelText('Quantity · BTC')).toBeNull();
+    fireEvent.change(screen.getByLabelText('Quantity · ETH'), { target: { value: '0.00000001' } });
+    fireEvent.change(screen.getByLabelText('Unit price / opening cost · USDT/ETH'), { target: { value: '100' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(mocks.createTrade).toHaveBeenCalledWith(expect.objectContaining({
+      accountId: 1, symbol: 'ETHUSDT', market: 'crypto', currency: 'USDT', quantity: 0.00000001, price: 100,
+    })));
+    expect(mocks.createTrade).toHaveBeenCalledOnce();
+    fireEvent.change(market, { target: { value: 'cn' } });
+    expect(screen.getByLabelText('Shares')).toBeVisible();
+    expect(screen.getByLabelText('Price / opening cost per share · CNY')).toBeVisible();
   });
   it('blocks future holdings before creating an account or posting a trade and allows a corrected date', async () => {
     mocks.getAccounts.mockResolvedValue({ accounts: [] });

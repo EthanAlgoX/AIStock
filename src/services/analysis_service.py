@@ -118,8 +118,25 @@ class AnalysisService:
                 config = copy.copy(config)
                 config.report_language = normalized_report_language
             
+            # A binding is supplied by the workspace worker, never by HTTP inputs.
+            from src.agent.codex_research import ACTIVE_CODEX_RESEARCH
+            binding = ACTIVE_CODEX_RESEARCH.get()
+            pipeline_options = {}
+            if binding is not None:
+                if query_source != "strategy_kernel" or agent_mode is not False or config.agent_backend != "codex_app_server":
+                    self.last_error = "当前研究路径无法保证只使用指定的 Codex 订阅。"
+                    return None
+                from src.agent.codex_research import build_research_analyzer
+                config = copy.copy(config)
+                config.report_integrity_retry = 0
+                config.litellm_model = binding.model or "codex_app_server"
+                pipeline_options = {
+                    "analyzer_override": build_research_analyzer(binding, config, skills),
+                    "daily_market_context_allow_generate": False,
+                }
             # 创建分析流水线
             pipeline = StockAnalysisPipeline(
+                **pipeline_options,
                 config=config,
                 query_id=query_id,
                 trace_id=effective_trace_id,

@@ -217,9 +217,11 @@ def run_member_maintenance(*, alerts=False, reconcile=False):
                 elif alerts:
                     AlertWorker().run_once()
                 else:
+                    from src.services.portfolio_daily_service import PortfolioDailyService
                     workspace.run_due_schedules()
                     from src.services.simulation_portfolio_service import SimulationPortfolioService
                     SimulationPortfolioService().due()
+                    PortfolioDailyService().tick()
         except Exception:
             logging.getLogger(__name__).exception('Private workspace maintenance failed for %s', user['id'])
 

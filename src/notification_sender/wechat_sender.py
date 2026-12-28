@@ -15,6 +15,7 @@ from typing import Optional
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.notification_sender.robot_receipt import robot_receipt
 
 
 logger = logging.getLogger(__name__)
@@ -91,11 +92,7 @@ class WechatSender:
             logger.info(f"消息内容超长({content_bytes}字节/{len(content)}字符)，将分批发送")
             return self._send_wechat_chunked(sanitized_content, max_bytes)
         
-        try:
-            return self._send_wechat_message(sanitized_content, timeout_seconds=timeout_seconds)
-        except Exception as e:
-            logger.error(f"发送企业微信消息失败: {e}")
-            return False
+        return self._send_wechat_message(sanitized_content, timeout_seconds=timeout_seconds)
 
     def _send_wechat_image(self, image_bytes: bytes) -> bool:
         """Send image via WeChat Work webhook msgtype image (Issue #289)."""
@@ -107,51 +104,32 @@ class WechatSender:
                 len(image_bytes), WECHAT_IMAGE_MAX_BYTES,
             )
             return False
-        try:
-            b64 = base64.b64encode(image_bytes).decode("ascii")
-            md5_hash = hashlib.md5(image_bytes).hexdigest()
-            payload = {
-                "msgtype": "image",
-                "image": {"base64": b64, "md5": md5_hash},
-            }
-            response = requests.post(
-                self._wechat_url, json=payload, timeout=30, verify=self._webhook_verify_ssl
-            )
-            if response.status_code == 200:
-                result = response.json()
-                if result.get("errcode") == 0:
-                    logger.info("企业微信图片发送成功")
-                    return True
-                logger.error("企业微信图片发送失败: %s", result.get("errmsg", ""))
-            else:
-                logger.error("企业微信请求失败: HTTP %s", response.status_code)
-            return False
-        except Exception as e:
-            logger.error("企业微信图片发送异常: %s", e)
-            return False
+        payload = {
+            "msgtype": "image",
+            "image": {
+                "base64": base64.b64encode(image_bytes).decode("ascii"),
+                "md5": hashlib.md5(image_bytes).hexdigest(),
+            },
+        }
+        return self._post_wechat(payload, timeout=30)
     
     def _send_wechat_message(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
         """发送企业微信消息"""
-        payload = self._gen_wechat_payload(content)
-        
-        response = requests.post(
-            self._wechat_url,
-            json=payload,
-            timeout=timeout_seconds or 10,
-            verify=self._webhook_verify_ssl
-        )
-        
-        if response.status_code == 200:
-            result = response.json()
-            if result.get('errcode') == 0:
-                logger.info("企业微信消息发送成功")
-                return True
-            else:
-                logger.error(f"企业微信返回错误: {result}")
-                return False
-        else:
-            logger.error(f"企业微信请求失败: {response.status_code}")
-            return False
+        return self._post_wechat(self._gen_wechat_payload(content), timeout=timeout_seconds or 10)
+
+    def _post_wechat(self, payload: dict, *, timeout: float) -> bool:
+        try:
+            response = requests.post(
+                self._wechat_url, json=payload, timeout=timeout,
+                verify=self._webhook_verify_ssl, allow_redirects=False,
+            )
+            receipt = robot_receipt(response, "企业微信")
+        except Exception as exc:
+            logger.error("企业微信推送异常: %s", type(exc).__name__)
+            receipt = None
+        if getattr(self, "_robot_receipts", None) is not None:
+            self._robot_receipts.append(receipt)
+        return receipt is True
         
     def _send_wechat_chunked(self, content: str, max_bytes: int) -> bool:
         """

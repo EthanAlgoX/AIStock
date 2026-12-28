@@ -10,6 +10,7 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
 
+from api.v1.endpoints.portfolio_daily import router as daily_router
 from api.v1.errors import api_error
 from api.v1.schemas.analysis import DuplicateTaskErrorResponse, TaskAccepted
 from api.v1.schemas.common import ErrorResponse
@@ -43,11 +44,13 @@ from src.services.portfolio_service import (
     PortfolioConflictError,
     PortfolioOversellError,
     PortfolioService,
+    position_for_analysis,
 )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+router.include_router(daily_router)
 
 
 def _bad_request(exc: Exception) -> HTTPException:
@@ -61,6 +64,10 @@ def _internal_error(message: str, exc: Exception) -> HTTPException:
 
 def _conflict_error(*, error: str, message: str) -> HTTPException:
     return api_error(409, error, message)
+
+
+def _oversell_error(exc: PortfolioOversellError) -> HTTPException:
+    return api_error(409, "portfolio_oversell", str(exc), detail=exc.as_detail())
 
 
 def _serialize_import_record(item: dict) -> PortfolioImportTradeItem:
@@ -187,7 +194,7 @@ def create_trade(request: PortfolioTradeCreateRequest) -> PortfolioEventCreatedR
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
     except PortfolioOversellError as exc:
-        raise _conflict_error(error="portfolio_oversell", message=str(exc))
+        raise _oversell_error(exc)
     except PortfolioConflictError as exc:
         raise _conflict_error(error="conflict", message=str(exc))
     except ValueError as exc:
@@ -244,6 +251,8 @@ def delete_trade(trade_id: int) -> PortfolioDeleteResponse:
         return PortfolioDeleteResponse(deleted=1)
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except PortfolioOversellError as exc:
+        raise _oversell_error(exc)
     except HTTPException:
         raise
     except Exception as exc:
@@ -351,6 +360,8 @@ def create_corporate_action(request: PortfolioCorporateActionCreateRequest) -> P
         return PortfolioEventCreatedResponse(**data)
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except PortfolioOversellError as exc:
+        raise _oversell_error(exc)
     except ValueError as exc:
         raise _bad_request(exc)
     except Exception as exc:
@@ -405,6 +416,8 @@ def delete_corporate_action(action_id: int) -> PortfolioDeleteResponse:
         return PortfolioDeleteResponse(deleted=1)
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except PortfolioOversellError as exc:
+        raise _oversell_error(exc)
     except HTTPException:
         raise
     except Exception as exc:
@@ -535,12 +548,15 @@ def _resolve_position_analysis_context(
             )
 
     account, position, position_symbol = matches[0]
+    position = position_for_analysis(account, position)
     return {
         "account_id": account.get("account_id"),
         "account_name": account.get("account_name"),
         "symbol": position_symbol or target,
         "market": position.get("market"),
         "currency": position.get("currency"),
+        "valuation_currency": position.get("valuation_currency") or account.get("base_currency"),
+        "limitations": position.get("limitations") or [],
         "quantity": position.get("quantity"),
         "avg_cost": position.get("avg_cost"),
         "total_cost": position.get("total_cost"),

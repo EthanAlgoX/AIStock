@@ -130,6 +130,7 @@ def _context_payload(context: ToolAccessContext) -> dict:
         "max_result_bytes": context.max_result_bytes,
         "redact_result": context.redact_result,
         "audit_context": context.audit_context,
+        "portfolio_account_id": context.portfolio_account_id,
     }
 
 
@@ -159,6 +160,7 @@ def _context_from_payload(payload: dict) -> ToolAccessContext:
         max_result_bytes=payload.get("max_result_bytes"),
         redact_result=bool(payload.get("redact_result")),
         audit_context=payload.get("audit_context") or {},
+        portfolio_account_id=payload.get("portfolio_account_id"),
     )
 
 
@@ -171,6 +173,14 @@ def _execute_registered_tool(
     # worker from inheriting a cached registry or database connections.
     from src.agent.factory import get_tool_registry
     from src.agent.tool_surface import ToolSurface
+    from src.agent.tools import codex_portfolio
+
+    if tool_name == codex_portfolio.NAME:
+        from src.agent.tools.registry import ToolRegistry
+
+        registry = ToolRegistry()
+        registry.register(codex_portfolio.definition(context.portfolio_account_id, (context.time_range or {}).get("as_of")))
+        return ToolSurface(registry).execute_tool(tool_name, arguments, context)
 
     return ToolSurface(get_tool_registry()).execute_tool(tool_name, arguments, context)
 

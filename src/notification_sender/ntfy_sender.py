@@ -106,13 +106,14 @@ class NtfySender:
                 headers=headers,
                 timeout=timeout_seconds or 10,
                 verify=self._webhook_verify_ssl,
+                # A login page reached via a redirect is not a publish receipt.
+                allow_redirects=False,
             )
             if 200 <= response.status_code < 300:
                 logger.info("ntfy 消息发送成功")
                 return True
 
             logger.error("ntfy 请求失败: HTTP %s", response.status_code)
-            logger.debug("ntfy 响应内容: %s", response.text)
             return False
         except requests.exceptions.Timeout:
             logger.error("发送 ntfy 消息失败: 请求超时")

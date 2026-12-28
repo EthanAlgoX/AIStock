@@ -20,6 +20,25 @@ const mount = () => render(<UiLanguageProvider><MemoryRouter><HoldingsPage /></M
 
 describe('holdings research desk', () => {
   beforeEach(() => { vi.resetAllMocks(); localStorage.setItem('dsa.uiLanguage', 'en'); api.dashboard.mockResolvedValue(data); api.run.mockResolvedValue({ id: 'new' }); });
+  it('separates stale positions from actionable risks even with old alert labels', async () => {
+    const current = data.items[0];
+    api.dashboard.mockResolvedValue({ ...data, items: [
+      current,
+      { ...current, accountId: 2, accountName: 'Other', stockName: 'Stale example',
+        position: { ...current.position, symbol: 'MSFT', price_stale: true } },
+    ] });
+    mount();
+    const pending = await screen.findByRole('button', { name: '1 awaiting price verification' });
+    fireEvent.click(pending);
+    expect(screen.getByRole('combobox', { name: 'Filter holdings' })).toHaveValue('unpriced');
+    expect(screen.getByRole('heading', { name: 'Stale example' })).toBeVisible();
+    expect(screen.getByText('Price unverified · no action')).toBeVisible();
+    expect(screen.queryByText('Loss threshold · review reduction')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Apple Inc.' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter holdings' }), { target: { value: 'risk' } });
+    expect(screen.queryByRole('heading', { name: 'Stale example' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Apple Inc.' })).toBeVisible();
+  });
   it('leads with short research and keeps settings closed, with English-only chrome', async () => {
     const view = mount();
     await screen.findByText('Review the trend before reducing exposure.');
@@ -31,6 +50,22 @@ describe('holdings research desk', () => {
     expect(screen.getByRole('link', { name: 'Full research & progress' })).toHaveAttribute('href', '/stock-research?run=run');
     expect(screen.getByRole('heading', { name: 'Apple Inc.' })).toBeVisible();
     expect(screen.getByText('AAPL · US · USD')).toBeVisible();
+  });
+  it.each([
+    ['position_changed', 'Your position changed.'],
+    ['method_changed', 'Your research method changed.'],
+    ['session_changed', 'The trading session changed.'],
+    ['unverified_snapshot', 'The previous research inputs could not be verified.'],
+  ])('hides stale results and allows a replacement for %s', async (staleReason, message) => {
+    api.dashboard.mockResolvedValue({ ...data, items: [{ ...data.items[0], run: {
+      ...data.items[0].run, status: 'running', currentSession: false, staleReason,
+    } }] });
+    mount();
+    expect(await screen.findByText('Historical research · update needed')).toBeVisible();
+    expect(screen.getByText((text) => text.startsWith(message))).toBeVisible();
+    expect(screen.queryByText('Review the trend before reducing exposure.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Research holding' })).toBeEnabled();
+    expect(screen.getByRole('link', { name: 'Full research & progress' })).toHaveAttribute('href', '/stock-research?run=run');
   });
   it('restores background state after mounting and prevents duplicate submission', async () => {
     api.dashboard.mockResolvedValue({ ...data, items: [{ ...data.items[0], run: { ...data.items[0].run, status: 'running' }, brief: null }] });
@@ -71,6 +106,35 @@ describe('holdings research desk', () => {
     expect(screen.getByRole('heading', { name: 'Apple Inc.' })).toBeVisible();
     expect(api.run).not.toHaveBeenCalled();
   });
+  it.each([['BTCUSDT', 'BTC'], ['1000SATSUSDT', '1000SATS']])(
+    'uses the actual base asset for %s when there is no verified name', async (symbol, base) => {
+      const item = { ...data.items[0], stockName: null, brief: null, position: {
+        ...data.items[0].position, market: 'crypto', currency: 'USDT', symbol,
+        quantity: 0.00000001, avg_cost: 0.00001234, last_price: 0.00001341,
+      } };
+      api.dashboard.mockResolvedValue({ ...data, items: [data.items[0], item] });
+      mount();
+      expect(await screen.findByRole('heading', { name: base + '/USDT' })).toBeVisible();
+      expect(screen.getByText('Test account · 0.00000001 ' + base)).toBeVisible();
+      expect(screen.getAllByText('0.00001234')[0]).toBeVisible();
+      expect(screen.getAllByText('0.00001341')[0]).toBeVisible();
+      expect(screen.getByText('Test account · 10 shares')).toBeVisible();
+      expect(screen.queryByText('Name pending identification')).toBeNull();
+      fireEvent.change(screen.getByLabelText('Search holdings'), { target: { value: base + '/USDT' } });
+      expect(screen.getByRole('heading', { name: base + '/USDT' })).toBeVisible();
+      expect(screen.queryByText('Test account · 10 shares')).toBeNull();
+    },
+  );
+  it.each([['BTCUSD', 'USD'], ['BTCUSDT', 'CNY'], ['?USDT', 'USDT']])(
+    'does not guess a spot unit for an unsupported or mismatched %s / %s', async (symbol, currency) => {
+      api.dashboard.mockResolvedValue({ ...data, items: [{ ...data.items[0], stockName: null, brief: null,
+        position: { ...data.items[0].position, market: 'crypto', symbol, currency },
+      }] });
+      mount();
+      expect(await screen.findByText('Test account · 10 units')).toBeVisible();
+      expect(screen.queryByText('Test account · 10 BTC')).toBeNull();
+    },
+  );
   it('offers crypto in both market filters and narrows each list independently', async () => {
     const crypto = { ...data.items[0], stockName: 'Bitcoin', position: {
       ...data.items[0].position, symbol: 'BTCUSDT', market: 'crypto', currency: 'USDT',

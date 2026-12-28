@@ -37,6 +37,8 @@ class CustomWebhookSender:
         self._custom_webhook_bearer_token = getattr(config, 'custom_webhook_bearer_token', None)
         self._custom_webhook_body_template = getattr(config, 'custom_webhook_body_template', None)
         self._webhook_verify_ssl = getattr(config, 'webhook_verify_ssl', True)
+        # Only per-target sender copies collect an explicit HTTP refusal.
+        self._custom_http_refused: Optional[bool] = None
  
     def send_to_custom(self, content: str) -> bool:
         """
@@ -75,10 +77,12 @@ class CustomWebhookSender:
                 if self._is_dingtalk_webhook(url):
                     templated_payload = self._build_custom_webhook_template_payload(content)
                     if templated_payload is not None:
-                        if self._post_custom_webhook(url, templated_payload, timeout=30):
+                        receipt = self._post_custom_webhook(url, templated_payload, timeout=30)
+                        if receipt:
                             logger.info(f"自定义 Webhook {i+1}（钉钉模板）推送成功")
                             success_count += 1
-                        elif self._send_dingtalk_chunked(url, content, max_bytes=20000):
+                        elif (receipt is False and self._custom_http_refused is None
+                              and self._send_dingtalk_chunked(url, content, max_bytes=20000)):
                             logger.info(f"自定义 Webhook {i+1}（钉钉模板失败，回退分批）推送成功")
                             success_count += 1
                         else:
@@ -99,7 +103,8 @@ class CustomWebhookSender:
                     logger.error(f"自定义 Webhook {i+1} 推送失败")
                     
             except Exception as e:
-                logger.error(f"自定义 Webhook {i+1} 推送异常: {e}")
+                # Transport exceptions can contain the entire signed target URL.
+                logger.error("自定义 Webhook %d 推送异常: %s", i + 1, type(e).__name__)
         
         logger.info(f"自定义 Webhook 推送完成：成功 {success_count}/{len(self._custom_webhook_urls)}")
         return success_count > 0
@@ -124,12 +129,14 @@ class CustomWebhookSender:
                         )
                     response = requests.post(
                         url, data=data, files=files, headers=headers, timeout=30,
-                        verify=self._webhook_verify_ssl
+                        verify=self._webhook_verify_ssl, allow_redirects=False,
                     )
                     if response.status_code in (200, 204):
                         logger.info("自定义 Webhook %d（Discord 图片）推送成功", i + 1)
                         success_count += 1
                     else:
+                        if self._custom_http_refused is not None:
+                            self._custom_http_refused = response.status_code >= 400
                         logger.error(
                             "自定义 Webhook %d（Discord 图片）推送失败: HTTP %s",
                             i + 1, response.status_code,
@@ -147,10 +154,10 @@ class CustomWebhookSender:
                             "自定义 Webhook %d 不支持图片，且无回退内容，跳过", i + 1
                         )
             except Exception as e:
-                logger.error("自定义 Webhook %d 图片推送异常: %s", i + 1, e)
+                logger.error("自定义 Webhook %d 图片推送异常: %s", i + 1, type(e).__name__)
         return success_count > 0
 
-    def _post_custom_webhook(self, url: str, payload: dict, timeout: int = 30) -> bool:
+    def _post_custom_webhook(self, url: str, payload: dict, timeout: int = 30) -> Optional[bool]:
         headers = {
             'Content-Type': 'application/json; charset=utf-8',
             'User-Agent': 'StockAnalysis/1.0',
@@ -159,12 +166,17 @@ class CustomWebhookSender:
         if self._custom_webhook_bearer_token:
             headers['Authorization'] = f'Bearer {self._custom_webhook_bearer_token}'
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        response = requests.post(url, data=body, headers=headers, timeout=timeout, verify=self._webhook_verify_ssl)
+        # Authorization covers this exact endpoint. 307/308 would replay
+        # the message elsewhere, and a login page's 200 is not a receipt.
+        response = requests.post(url, data=body, headers=headers, timeout=timeout,
+                                 verify=self._webhook_verify_ssl, allow_redirects=False)
         if response.status_code == 200:
             return True
+        if self._custom_http_refused is not None:
+            self._custom_http_refused = response.status_code >= 400
         logger.error(f"自定义 Webhook 推送失败: HTTP {response.status_code}")
-        logger.debug(f"响应内容: {response.text[:200]}")
-        return False
+        # Do not submit the template again as chunks on an ambiguous reply.
+        return False if 400 <= response.status_code < 500 else None
 
     def test_custom_webhooks(self, content: str, *, timeout_seconds: float = 20.0) -> List[Dict[str, Any]]:
         """Send a test message to each custom webhook and return raw per-URL attempts."""
@@ -218,6 +230,7 @@ class CustomWebhookSender:
                 headers=headers,
                 timeout=timeout_seconds,
                 verify=self._webhook_verify_ssl,
+                allow_redirects=False,
             )
         except Exception as exc:
             error_code, retryable = self._classify_custom_webhook_exception(exc)

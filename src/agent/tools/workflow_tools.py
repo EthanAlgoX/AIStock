@@ -55,6 +55,12 @@ def execute_research_workflow(version_id: int, purpose: str, inputs: dict, *, ma
         stock_market = get_market_for_stock(inputs.get("symbol"))
         if stock_market is None or stock_market != configured_market:
             raise ValueError("股票市场与正式策略市场不一致，或股票代码无法识别。")
+    from src.agent.codex_research import ACTIVE_CODEX_RESEARCH
+    if ACTIVE_CODEX_RESEARCH.get() is not None:
+        package = version.get("strategyPackage") or {}
+        if (purpose != "research_report" or package.get("kind") != "builtin_python"
+                or package.get("entrypoint") != "src.strategy_kernels.single_stock_research:run"):
+            raise ValueError("仅受信任的内置单股报告支持已验证的 Codex 订阅通道。")
     token = _ACTIVE_WORKFLOW.set(True)
     try:
         result = StrategyKernelExecutorService(service).execute_product(version_id, inputs)

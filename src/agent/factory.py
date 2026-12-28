@@ -406,7 +406,7 @@ def build_agent_executor(config=None, skills: Optional[List[str]] = None):
     )
 
 
-def _filtered_tool_registry(tool_ids: Optional[List[str]] = None):
+def _filtered_tool_registry(tool_ids: Optional[List[str]] = None, *, codex: bool = False):
     """Return an isolated ToolRegistry restricted to a validated allowlist."""
     registry = get_tool_registry()
     if tool_ids is None:
@@ -417,6 +417,9 @@ def _filtered_tool_registry(tool_ids: Optional[List[str]] = None):
     requested = set(tool_ids)
     for tool_def in registry.list_tools():
         if tool_def.name in requested:
+            if codex and tool_def.name == "get_portfolio_snapshot":
+                from src.agent.tools.codex_portfolio import definition
+                tool_def = definition()
             filtered.register(tool_def)
     unknown = requested - set(filtered.list_names())
     if unknown:
@@ -456,7 +459,7 @@ def build_agent_chat_executor(
     if backend_id == "litellm" and arch == "multi" and frozen_skill_instructions is None:
         return build_agent_executor(config, skills=skills)
 
-    registry = _filtered_tool_registry(tool_ids)
+    registry = _filtered_tool_registry(tool_ids, codex=backend_id == "codex_app_server")
     if external_tools:
         if registry is get_tool_registry():
             from src.agent.tools.registry import ToolRegistry

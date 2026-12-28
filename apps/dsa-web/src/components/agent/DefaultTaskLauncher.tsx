@@ -33,7 +33,7 @@ export default function DefaultTaskLauncher({ kind, market = "CN", stock, onRunS
     if (!plan || busy) return;
     await startRun(async () => {
       const task = await workspaceApi.createTask({ ...plan.task, config: { ...plan.task.config, reportLanguage: language } });
-      const started = await workspaceApi.runTask(task.id);
+      const started = await workspaceApi.runTask(task.id, undefined, task.version, kind);
       if (mounted.current) onRunStarted?.(started);
       return started;
     }, "默认方案启动未确认，请查看运行记录与 Agent 状态。");

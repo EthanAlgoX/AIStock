@@ -566,6 +566,18 @@ def test_portfolio_block_is_auxiliary_and_does_not_change_quality_score() -> Non
     assert "portfolio: missing" not in pack.data_quality.limitations
 
 
+def test_foreign_position_context_keeps_the_unit_and_availability_of_converted_profit() -> None:
+    for profit, expected in [(None, ContextFieldStatus.PARTIAL), (70, ContextFieldStatus.AVAILABLE)]:
+        context = {"currency": "CNY", "valuation_currency": "USD", "unrealized_pnl_base": profit,
+                   "price_available": True, "limitations": ["fx_unverified"] if profit is None else []}
+        block = AnalysisContextBuilder.build(_artifacts(portfolio_context=context)).blocks["portfolio"]
+        assert block.status == expected
+        assert ("portfolio_fx_unverified" in block.warnings) == (profit is None)
+        assert block.items["currency"].value == "CNY"
+        assert block.items["valuation_currency"].value == "USD"
+        assert block.items["unrealized_pnl_base"].value == profit
+
+
 def test_build_batch_returns_one_pack_per_artifact() -> None:
     packs = AnalysisContextBuilder.build_batch(
         [

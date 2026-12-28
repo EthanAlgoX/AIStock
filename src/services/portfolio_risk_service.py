@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11,11 +13,39 @@ from src.config import Config, get_config
 from src.repositories.portfolio_repo import PortfolioRepository
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
-from src.services.portfolio_service import PortfolioService
+from src.services.portfolio_service import PortfolioService, fx_unverified as _unverified_fx, quote_currency_mismatch
 
 logger = logging.getLogger(__name__)
 
 DEFENSIVE_DECISION_SIGNAL_ACTIONS = ("sell", "reduce", "alert")
+_PRICE_LIMITS = {"price_missing", "price_stale"}
+
+
+def position_price_issue(position: Dict[str, Any]) -> Optional[str]:
+    """Check the evidence itself, including snapshots saved before quality flags propagated."""
+    price = position.get("last_price")
+    if (position.get("price_available") is not True or position.get("price_source") == "missing"
+            or type(price) not in (int, float) or not math.isfinite(price) or price <= 0
+            or "price_missing" in (position.get("limitations") or [])
+            or quote_currency_mismatch(position.get("symbol"), position.get("market"), position.get("currency"),
+                                       position.get("quote_currency"))):
+        return "price_missing"
+    if position.get("price_stale") is not False or "price_stale" in (position.get("limitations") or []):
+        return "price_stale"
+    return None
+
+
+def _history_issue(row: Any) -> Optional[str]:
+    """A stored numeric equity alone cannot establish that every holding was priced."""
+    try:
+        account = json.loads(row.payload or "")
+        positions = account.get("positions")
+        if (not isinstance(positions, list) or _PRICE_LIMITS.intersection(account.get("limitations") or [])
+                or any(position_price_issue(position) for position in positions)):
+            return "price_unverified"
+        return "fx_unverified" if row.fx_stale or _unverified_fx(account) else None
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        return "price_unverified"
 
 
 class PortfolioRiskService:
@@ -51,6 +81,22 @@ class PortfolioRiskService:
             cost_method=cost_method,
             include_realtime=include_realtime,
         )
+        return self.risk_from_snapshot(snapshot, account_id=account_id, as_of=as_of_date, cost_method=cost_method)
+
+    def risk_from_snapshot(
+        self, snapshot: Dict[str, Any], *, account_id: Optional[int] = None,
+        as_of: Optional[date] = None, cost_method: str = "fifo",
+    ) -> Dict[str, Any]:
+        """Evaluate one captured portfolio without fetching or replacing its prices."""
+        as_of_date = as_of or date.fromisoformat(snapshot["as_of"])
+        limitations = list(snapshot.get("limitations") or [])
+        fx_unverified = _unverified_fx(snapshot)
+        for account in snapshot["accounts"]:
+            fx_unverified = fx_unverified or _unverified_fx(account)
+            for pos in account["positions"]:
+                issue = position_price_issue(pos)
+                if issue and issue not in limitations:
+                    limitations.append(issue)
 
         thresholds = {
             "concentration_alert_pct": float(getattr(self.config, "portfolio_risk_concentration_alert_pct", 35.0)),
@@ -60,30 +106,42 @@ class PortfolioRiskService:
             "lookback_days": int(getattr(self.config, "portfolio_risk_lookback_days", 180)),
         }
 
-        concentration = self._build_concentration(
-            snapshot,
-            thresholds["concentration_alert_pct"],
-            as_of_date=as_of_date,
-        )
-        sector_concentration = self._build_sector_concentration(
-            snapshot,
-            thresholds["concentration_alert_pct"],
-            as_of_date=as_of_date,
-        )
-        self._ensure_drawdown_snapshot_window(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            cost_method=cost_method,
-            lookback_days=thresholds["lookback_days"],
-            include_realtime=include_realtime,
-        )
-        drawdown = self._build_drawdown(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            cost_method=cost_method,
-            threshold_pct=thresholds["drawdown_alert_pct"],
-            lookback_days=thresholds["lookback_days"],
-        )
+        price_unverified = bool(_PRICE_LIMITS.intersection(limitations))
+        exposures = None if price_unverified or fx_unverified else self._converted_exposures(snapshot, as_of_date)
+        fx_unverified = fx_unverified or (not price_unverified and exposures is None)
+        if fx_unverified and "fx_unverified" not in limitations:
+            limitations.append("fx_unverified")
+        if exposures is None:
+            # Preserve the existing numeric schema, but never rank a partial
+            # denominator or use a placeholder equity to calculate a drawdown.
+            reason = "price_unverified" if price_unverified else "fx_unverified"
+            unavailable = {"available": False, "reason": reason, "alert": False}
+            weights = {**unavailable, "total_market_value": 0.0, "top_weight_pct": 0.0}
+            concentration = {**weights, "top_positions": []}
+            sector_concentration = {
+                **weights, "top_sectors": [], "errors": [],
+                "coverage": {"classified_count": 0, "unclassified_count": 0, "failed_count": 0},
+            }
+            drawdown = {**unavailable, "series_points": 0, "excluded_days": 1,
+                        "max_drawdown_pct": 0.0, "current_drawdown_pct": 0.0,
+                        "fx_stale": fx_unverified}
+        else:
+            concentration = self._build_concentration(
+                snapshot, thresholds["concentration_alert_pct"], exposures,
+            )
+            sector_concentration = self._build_sector_concentration(
+                snapshot, thresholds["concentration_alert_pct"], exposures,
+            )
+            self._ensure_drawdown_snapshot_window(
+                account_id=account_id, as_of_date=as_of_date,
+                captured_ids={account["account_id"] for account in snapshot["accounts"]},
+                cost_method=cost_method, lookback_days=thresholds["lookback_days"],
+            )
+            drawdown = self._build_drawdown(
+                snapshot=snapshot, account_id=account_id, as_of_date=as_of_date,
+                cost_method=cost_method, threshold_pct=thresholds["drawdown_alert_pct"],
+                lookback_days=thresholds["lookback_days"],
+            )
         stop_loss = self._build_stop_loss(snapshot, thresholds)
         decision_signal_risk = self._build_decision_signal_risk(snapshot)
 
@@ -92,6 +150,8 @@ class PortfolioRiskService:
             "account_id": account_id,
             "cost_method": cost_method,
             "currency": snapshot["currency"],
+            "data_quality": "partial" if limitations else "ok",
+            "limitations": limitations,
             "thresholds": thresholds,
             "concentration": concentration,
             "sector_concentration": sector_concentration,
@@ -204,20 +264,21 @@ class PortfolioRiskService:
         self,
         *,
         account_id: Optional[int],
+        captured_ids: set[int],
         as_of_date: date,
         cost_method: str,
         lookback_days: int,
-        include_realtime: bool,
     ) -> None:
-        if lookback_days <= 0:
+        if lookback_days <= 0 or not captured_ids:
             return
 
-        start_date = self._resolve_backfill_start_date(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            lookback_days=lookback_days,
-        )
-        if start_date > as_of_date:
+        accounts = [account for account in self.repo.list_accounts(include_inactive=False)
+                    if account.id in captured_ids]
+        first_dates = [self.repo.get_first_activity_date(account_id=account.id, as_of=as_of_date)
+                       for account in accounts]
+        first = min((day for day in first_dates if day is not None), default=as_of_date)
+        start_date = max(as_of_date - timedelta(days=lookback_days), first)
+        if start_date >= as_of_date:
             return
 
         existing_rows = self.repo.list_daily_snapshots_for_risk(
@@ -226,62 +287,21 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
-        if account_id is not None:
-            existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
-            current_date = start_date
-            while current_date <= as_of_date:
-                if current_date not in existing_dates:
-                    self.portfolio_service.get_portfolio_snapshot(
-                        account_id=account_id,
-                        as_of=current_date,
-                        cost_method=cost_method,
-                        include_realtime=include_realtime,
-                    )
-                    existing_dates.add(current_date)
-                current_date += timedelta(days=1)
-            return
-
-        account_ids = [int(account.id) for account in self.repo.list_accounts(include_inactive=False)]
-        if not account_ids:
-            return
         existing_pairs = {(int(row.account_id), row.snapshot_date) for row in existing_rows}
         current_date = start_date
-        while current_date <= as_of_date:
-            if not all((aid, current_date) in existing_pairs for aid in account_ids):
-                self.portfolio_service.get_portfolio_snapshot(
-                    account_id=None,
-                    as_of=current_date,
-                    cost_method=cost_method,
-                    include_realtime=include_realtime,
-                )
-                for aid in account_ids:
-                    existing_pairs.add((aid, current_date))
+        while current_date < as_of_date:
+            for account in accounts:
+                if (account.id, current_date) not in existing_pairs:
+                    self.portfolio_service.cache_historical_valuation(
+                        account=account, as_of=current_date, cost_method=cost_method,
+                    )
             current_date += timedelta(days=1)
 
-    def _resolve_backfill_start_date(
-        self,
-        *,
-        account_id: Optional[int],
-        as_of_date: date,
-        lookback_days: int,
-    ) -> date:
-        window_start = as_of_date - timedelta(days=lookback_days)
-        if account_id is not None:
-            first_activity = self.repo.get_first_activity_date(account_id=account_id, as_of=as_of_date)
-            return max(window_start, first_activity or as_of_date)
-
-        first_activity_candidates: List[date] = []
-        for account in self.repo.list_accounts(include_inactive=False):
-            first_activity = self.repo.get_first_activity_date(account_id=int(account.id), as_of=as_of_date)
-            if first_activity is not None:
-                first_activity_candidates.append(first_activity)
-        if not first_activity_candidates:
-            return as_of_date
-        return max(window_start, min(first_activity_candidates))
-
-    def _build_concentration(self, snapshot: Dict[str, Any], threshold_pct: float, *, as_of_date: date) -> Dict[str, Any]:
-        total_mv = float(snapshot.get("total_market_value", 0.0) or 0.0)
-        exposure_by_symbol: Dict[str, float] = {}
+    def _converted_exposures(
+        self, snapshot: Dict[str, Any], as_of_date: date,
+    ) -> Optional[List[Tuple[str, str, float]]]:
+        """Use the same FX evidence for both rankings, even if the cache changes after capture."""
+        exposures = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
                 symbol = str(pos.get("symbol") or "").strip().upper()
@@ -289,13 +309,32 @@ class PortfolioRiskService:
                     continue
                 market_value = float(pos.get("market_value_base") or 0.0)
                 valuation_currency = str(pos.get("valuation_currency") or account.get("base_currency") or "CNY")
-                converted, _, _ = self.portfolio_service.convert_amount(
+                converted, stale, _ = self.portfolio_service.convert_amount(
                     amount=market_value,
                     from_currency=valuation_currency,
                     to_currency="CNY",
                     as_of_date=as_of_date,
                 )
-                exposure_by_symbol[symbol] = exposure_by_symbol.get(symbol, 0.0) + converted
+                if stale or not math.isfinite(converted):
+                    return None
+                market = str(pos.get("market") or account.get("market") or "").strip().lower()
+                exposures.append((symbol, market, converted))
+        # A concurrent FX refresh can replace a valid rate with a different
+        # valid rate. Never mix new numerators with the old portfolio total.
+        # Positions are rounded to 8 decimal places and totals to 6.
+        if not math.isclose(math.fsum(value for _, _, value in exposures), snapshot["total_market_value"],
+                            rel_tol=1e-8, abs_tol=1e-6 * max(1, len(exposures))):
+            return None
+        return exposures
+
+    @staticmethod
+    def _build_concentration(
+        snapshot: Dict[str, Any], threshold_pct: float, exposures: List[Tuple[str, str, float]],
+    ) -> Dict[str, Any]:
+        total_mv = float(snapshot.get("total_market_value", 0.0) or 0.0)
+        exposure_by_symbol: Dict[str, float] = {}
+        for symbol, _, converted in exposures:
+            exposure_by_symbol[symbol] = exposure_by_symbol.get(symbol, 0.0) + converted
 
         rows = []
         for symbol, exposure in exposure_by_symbol.items():
@@ -312,6 +351,7 @@ class PortfolioRiskService:
 
         top_weight = rows[0]["weight_pct"] if rows else 0.0
         return {
+            "available": True,
             "total_market_value": round(total_mv, 6),
             "top_weight_pct": round(float(top_weight), 4),
             "alert": bool(top_weight >= threshold_pct),
@@ -322,8 +362,7 @@ class PortfolioRiskService:
         self,
         snapshot: Dict[str, Any],
         threshold_pct: float,
-        *,
-        as_of_date: date,
+        exposures: List[Tuple[str, str, float]],
     ) -> Dict[str, Any]:
         total_mv = float(snapshot.get("total_market_value", 0.0) or 0.0)
         sector_exposure: Dict[str, float] = {}
@@ -336,31 +375,16 @@ class PortfolioRiskService:
         errors: List[str] = []
         board_cache: Dict[Tuple[str, str], str] = {}
 
-        for account in snapshot.get("accounts", []):
-            for pos in account.get("positions", []):
-                symbol = str(pos.get("symbol") or "").strip().upper()
-                market = str(pos.get("market") or account.get("market") or "").strip().lower()
-                if not symbol:
-                    continue
-
-                market_value = float(pos.get("market_value_base") or 0.0)
-                valuation_currency = str(pos.get("valuation_currency") or account.get("base_currency") or "CNY")
-                converted, _, _ = self.portfolio_service.convert_amount(
-                    amount=market_value,
-                    from_currency=valuation_currency,
-                    to_currency="CNY",
-                    as_of_date=as_of_date,
-                )
-
-                sector = self._resolve_primary_sector(
-                    symbol=symbol,
-                    market=market,
-                    board_cache=board_cache,
-                    coverage=coverage,
-                    errors=errors,
-                )
-                sector_exposure[sector] = sector_exposure.get(sector, 0.0) + converted
-                sector_symbols.setdefault(sector, set()).add(symbol)
+        for symbol, market, converted in exposures:
+            sector = self._resolve_primary_sector(
+                symbol=symbol,
+                market=market,
+                board_cache=board_cache,
+                coverage=coverage,
+                errors=errors,
+            )
+            sector_exposure[sector] = sector_exposure.get(sector, 0.0) + converted
+            sector_symbols.setdefault(sector, set()).add(symbol)
 
         rows = []
         for sector, exposure in sector_exposure.items():
@@ -378,6 +402,7 @@ class PortfolioRiskService:
         top_weight = rows[0]["weight_pct"] if rows else 0.0
 
         return {
+            "available": True,
             "total_market_value": round(total_mv, 6),
             "top_weight_pct": round(float(top_weight), 4),
             "alert": bool(top_weight >= threshold_pct),
@@ -466,6 +491,7 @@ class PortfolioRiskService:
     def _build_drawdown(
         self,
         *,
+        snapshot: Dict[str, Any],
         account_id: Optional[int],
         as_of_date: date,
         cost_method: str,
@@ -478,33 +504,49 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
-        if not rows:
-            return {
-                "series_points": 0,
-                "max_drawdown_pct": 0.0,
-                "current_drawdown_pct": 0.0,
-                "alert": False,
-                "fx_stale": False,
-            }
-
-        grouped: Dict[str, float] = {}
-        stale_flag = False
+        # Use one coherent set of accounts per date. Dropping just the account
+        # with a missing price can look like a very large portfolio loss.
+        accounts = {account["account_id"] for account in snapshot["accounts"]}
+        by_day: Dict[date, Dict[int, Any]] = {}
         for row in rows:
-            key = row.snapshot_date.isoformat()
-            converted, stale, _ = self.portfolio_service.convert_amount(
-                amount=float(row.total_equity or 0.0),
-                from_currency=str(row.base_currency or "CNY"),
-                to_currency="CNY",
-                as_of_date=row.snapshot_date,
-            )
-            grouped[key] = grouped.get(key, 0.0) + converted
-            stale_flag = stale_flag or stale or bool(row.fx_stale)
+            if row.snapshot_date < as_of_date and row.account_id in accounts:
+                by_day.setdefault(row.snapshot_date, {})[row.account_id] = row
 
-        series: List[Tuple[str, float]] = sorted(grouped.items(), key=lambda item: item[0])
+        series: List[float] = []
+        history_issues = set()
+        excluded = 0
+        for day, members in sorted(by_day.items()):
+            issues = {_history_issue(row) for row in members.values()} - {None}
+            if members.keys() != accounts:
+                issues.add("price_unverified")
+            if issues:
+                history_issues.update(issues)
+                excluded += 1
+                continue
+            equity = 0.0
+            for row in members.values():
+                converted, stale, _ = self.portfolio_service.convert_amount(
+                    amount=float(row.total_equity), from_currency=str(row.base_currency or "CNY"),
+                    to_currency="CNY", as_of_date=day,
+                )
+                if stale or not math.isfinite(converted):
+                    history_issues.add("fx_unverified")
+                    excluded += 1
+                    break
+                equity += converted
+            else:
+                series.append(equity)
+
+        if accounts:
+            # A second reader can replace the same day's cache. Always use
+            # the exact equity that supplied this report's current weights.
+            series.append(float(snapshot["total_equity"]))
+        available = not excluded or len(series) >= 2
+        reason = "price_unverified" if "price_unverified" in history_issues else "fx_unverified"
         peak = 0.0
         max_drawdown = 0.0
         current_drawdown = 0.0
-        for _, equity in series:
+        for equity in series:
             peak = max(peak, equity)
             if peak <= 0:
                 drawdown = 0.0
@@ -514,11 +556,14 @@ class PortfolioRiskService:
             current_drawdown = drawdown
 
         return {
+            "available": available,
+            **({} if available else {"reason": reason}),
+            "excluded_days": excluded,
             "series_points": len(series),
             "max_drawdown_pct": round(max_drawdown, 4),
             "current_drawdown_pct": round(current_drawdown, 4),
-            "alert": bool(max_drawdown >= threshold_pct),
-            "fx_stale": stale_flag,
+            "alert": available and max_drawdown >= threshold_pct,
+            "fx_stale": "fx_unverified" in history_issues,
         }
 
     @staticmethod
@@ -528,8 +573,14 @@ class PortfolioRiskService:
         near_threshold = stop_loss_pct * near_ratio
 
         warnings: List[Dict[str, Any]] = []
+        unverified = 0
+        verified = 0
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
+                if position_price_issue(pos):
+                    unverified += 1
+                    continue
+                verified += 1
                 avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
                 last_price = float(pos.get("last_price", 0.0) or 0.0)
                 if avg_cost <= 0:
@@ -550,7 +601,11 @@ class PortfolioRiskService:
                 )
 
         warnings.sort(key=lambda item: item["loss_pct"], reverse=True)
+        available = not unverified or verified > 0
         return {
+            "available": available,
+            **({} if available else {"reason": "price_unverified"}),
+            "unverified_count": unverified,
             "near_alert": len(warnings) > 0,
             "triggered_count": sum(1 for item in warnings if item["is_triggered"]),
             "near_count": len(warnings),

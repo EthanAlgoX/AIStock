@@ -44,6 +44,7 @@ from src.storage import (
     WorkspaceMarketSubscriptionRecord,
     WorkspaceMcpServerRecord,
     WorkspaceRunRecord,
+    WorkspaceRunReceiptRecord,
     WorkspaceScheduleRecord,
     WorkspaceSkillRecord,
     WorkspaceTaskRecord,
@@ -1529,13 +1530,49 @@ class WorkspaceService:
     def _task_item(row: WorkspaceTaskRecord) -> dict[str, Any]:
         return {"id": row.id, "kind": row.task_kind, "name": row.name, "market": row.market, "objective": row.objective, "subject": _load(row.subject_json, {}), "config": _load(row.config_json, {}), "capabilities": normalize_bindings(_load(row.capability_bindings_json, {})), "version": row.version, "enabled": bool(row.enabled), "createdAt": _iso(row.created_at), "updatedAt": _iso(row.updated_at), "archivedAt": _iso(row.archived_at)}
 
-    def create_run(self, task_id: str, trigger_type: str = "manual") -> dict[str, Any]:
-        from src.services.portfolio_research_service import _PLAN_LOCK
-        # Serialize holding submission with daily scheduling in this runtime.
-        with _PLAN_LOCK:
-            return self._create_run(task_id, trigger_type)
+    def _receipt(self, key: str, task_id=None, trigger_type=None, expected_version=None, model=None):
+        with self.db.get_session() as session:
+            receipt = session.get(WorkspaceRunReceiptRecord, key)
+            if receipt is None:
+                return None
+            if task_id is not None and (
+                receipt.task_id != task_id or receipt.trigger_type != trigger_type
+                or receipt.requested_model != model
+                or (expected_version is not None and receipt.task_version != expected_version)
+            ):
+                raise WorkspaceError("request_conflict", "该请求号已用于另一项操作，请核对原回执。", 409)
+            return receipt.run_id
 
-    def _create_run(self, task_id: str, trigger_type: str = "manual") -> dict[str, Any]:
+    def run_receipt(self, key: str) -> dict[str, Any]:
+        run_id = self._receipt(key)
+        if not run_id:
+            raise WorkspaceError("receipt_not_found", "尚未找到这次提交的回执。", 404)
+        return self.get_run(run_id)
+
+    def create_run(self, task_id: str, trigger_type: str = "manual", *,
+                   client_request_id=None, expected_version=None, execution_model=None) -> dict[str, Any]:
+        from sqlalchemy.exc import IntegrityError
+        from src.services.portfolio_research_service import _PLAN_LOCK
+
+        # Replay before checking the current definition. An edit after the first
+        # commit must not change the meaning of an already accepted command.
+        signature = (client_request_id, task_id, trigger_type, expected_version, execution_model)
+        with _PLAN_LOCK:
+            existing = client_request_id and self._receipt(*signature)
+            if existing:
+                return self.get_run(existing)
+            try:
+                return self._create_run(task_id, trigger_type, client_request_id=client_request_id,
+                                        expected_version=expected_version, execution_model=execution_model)
+            except IntegrityError:
+                # A different process may have won the unique request ID.
+                existing = client_request_id and self._receipt(*signature)
+                if not existing:
+                    raise
+                return self.get_run(existing)
+
+    def _create_run(self, task_id: str, trigger_type: str = "manual", *,
+                    client_request_id=None, expected_version=None, execution_model=None) -> dict[str, Any]:
         from src.services.member_service import current_member
         claim = workspace_dispatch.take_claim() if trigger_type == "schedule" else None
         if current_member():
@@ -1545,6 +1582,22 @@ class WorkspaceService:
                 if active >= 5:
                     raise WorkspaceError('workspace_busy', '已有任务正在运行，请稍后重试。', 429)
         task = self.get_task(task_id)
+        if expected_version is not None and task["version"] != expected_version:
+            raise WorkspaceError("task_version_changed", "任务已被更新，请重新核对后再运行。", 409)
+        if execution_model is not None:
+            from src.agent.codex_capabilities import safe_model, host_codex_allowed
+            if (trigger_type != "manual" or task["kind"] != "research" or not safe_model(execution_model)
+                    or not host_codex_allowed() or task["config"].get("portfolioHolding")
+                    or task["config"].get("portfolioWatch")):
+                raise WorkspaceError("model_not_allowed", "仅本机手动单股研究支持指定 Codex 模型。", 409)
+
+        def acknowledge(session, accepted_id):
+            if client_request_id:
+                session.add(WorkspaceRunReceiptRecord(
+                    request_id=client_request_id, task_id=task_id, task_version=task["version"],
+                    trigger_type=trigger_type, requested_model=execution_model, run_id=accepted_id,
+                ))
+
         with self.db.get_session() as session:
             self._require_editable_task(session, task_id)
         if not task["enabled"]:
@@ -1587,16 +1640,6 @@ class WorkspaceService:
                     str(detail.get("message") or "无法确认当前市场的选股能力，请检查数据与工具配置。"),
                     exc.status_code,
                 ) from exc
-        if task["kind"] == "research":
-            from src.services.portfolio_research_service import PortfolioResearchService
-            context, existing_run = PortfolioResearchService(self).prepare_run(task, trigger_type)
-            if existing_run:
-                if claim:
-                    with self.db.session_scope() as session:
-                        workspace_dispatch.attach_run(session, claim, existing_run, reused=True)
-                return self.get_run(existing_run)
-            if context:
-                task["portfolioContext"] = context
         if task["kind"] == "expert_review" and task["subject"].get("stock"):
             from src.core.trading_calendar import get_market_for_stock
             from src.services.workspace_inputs import stock_code
@@ -1616,6 +1659,13 @@ class WorkspaceService:
             "runContext": {"dataSnapshotId": snapshot_id, "asOf": _iso(now)},
             "capabilitySnapshot": self._capability_snapshot(task["capabilities"]),
         }
+        if execution_model is not None:
+            task_snapshot["runContext"]["requestedModel"] = execution_model
+        # A default model is still a Codex request. Changing the host settings
+        # while queued must not send a paid API request for the pending job.
+        if (execution_model is not None or (task["kind"] in {"research", "screening"}
+                and getattr(get_config(), "agent_backend", None) == "codex_app_server")):
+            task_snapshot["runContext"]["requestedBackend"] = "codex_app_server"
         # Only published workflows have an approved task-level method. For
         # other tasks capture the selection at enqueue time, never from a
         # caller-provided config or a later edit while the run is queued.
@@ -1633,6 +1683,18 @@ class WorkspaceService:
                 {"id": member["expert"]["id"], "version": member["expert"]["version"]}
                 for member in task_snapshot["discussionSnapshot"]["members"]
             ]
+        if task["kind"] == "research":
+            from src.services.portfolio_research_service import PortfolioResearchService
+            context, existing_run = PortfolioResearchService(self).prepare_run(task_snapshot, trigger_type)
+            if existing_run:
+                if claim or client_request_id:
+                    with self.db.session_scope() as session:
+                        acknowledge(session, existing_run)
+                        if claim:
+                            workspace_dispatch.attach_run(session, claim, existing_run, reused=True)
+                return self.get_run(existing_run)
+            if context:
+                task_snapshot["portfolioContext"] = context
         with self.db.session_scope() as session:
             if task["config"].get("discussionProtocol") == "cross_response_v1" and task["config"].get("chatSessionId"):
                 message = ConversationMessage(session_id=task["config"]["chatSessionId"], role="user", content=task["objective"])
@@ -1642,6 +1704,7 @@ class WorkspaceService:
             run = WorkspaceRunRecord(id=run_id, task_id=task_id, task_kind=task["kind"], status="queued", trigger_type=trigger_type, data_snapshot_id=snapshot_id, task_snapshot_json=_dump(task_snapshot))
             snapshot = WorkspaceDataSnapshotRecord(id=snapshot_id, run_id=run_id, as_of=now, source_ids_json=_dump(source_ids), source_versions_json=_dump({source_id: {"selectedAt": _iso(now)} for source_id in source_ids}), quality_json=_dump({"status": "pending", "warnings": []}))
             session.add_all([run, snapshot])
+            acknowledge(session, run_id)
             if claim:
                 workspace_dispatch.attach_run(session, claim, run_id)
         cancel_event = threading.Event()
@@ -1680,6 +1743,12 @@ class WorkspaceService:
             if not acquired or cancel_event.is_set():
                 self._finish_run(run_id, "cancelled")
                 return
+            if task.get("config", {}).get("portfolioHolding") or task.get("config", {}).get("portfolioWatch"):
+                from src.services.portfolio_research_service import PortfolioResearchService
+                if not PortfolioResearchService(self).is_current_run(run_id, task):
+                    self._finish_run(run_id, "cancelled", error_code="portfolio_snapshot_stale",
+                                     error_message="持仓、研究设置或交易时段已变化，请重新研究。")
+                    return
             from src.services.user_activity_service import activity_scope, record_activity
             with activity_scope(task['kind'], run_id):
                 record_activity('task_started', resource=run_id, content=task.get('objective'))
@@ -1697,7 +1766,7 @@ class WorkspaceService:
                     except Exception:  # Notification failure must never change completed research.
                         logger.exception("Failed to send scheduled portfolio research notification for %s", run_id)
             else:
-                self._finish_run(run_id, "failed", error_code=result.get("errorCode") or "agent_failed", error_message=result.get("error") or "Agent 任务执行失败。")
+                self._finish_run(run_id, "failed", summary=result.get("summary"), error_code=result.get("errorCode") or "agent_failed", error_message=result.get("error") or "Agent 任务执行失败。")
         except Exception as exc:  # noqa: BLE001 - terminal state must be durable.
             logger.exception("Workspace run %s failed", run_id)
             self._finish_run(run_id, "failed", error_code="workspace_run_failed", error_message=str(exc)[:1000])
@@ -1716,6 +1785,31 @@ class WorkspaceService:
             return execute_portfolio_decision(self, run_id, task, cancel_event)
         bindings = normalize_bindings(task.get("capabilities"))
         version_id = config.get("strategyVersionId") if kind in {"research", "screening"} else None
+        context = task.get("runContext") or {}
+        requested_model = context.get("requestedModel")
+        runtime = get_config()
+        use_codex = getattr(runtime, "agent_backend", "") == "codex_app_server"
+        if context.get("requestedBackend") == "codex_app_server" and not use_codex:
+            return {"success": False, "errorCode": "subscription_required",
+                    "error": "排队期间 Codex 连接已变化，未改用其他模型。"}
+        pinned = None
+        if requested_model or (kind == "research" and version_id and use_codex):
+            from src.agent.codex_research import CodexResearch
+            from src.services.agent_backend_status_service import AgentBackendStatusService
+
+            if (getattr(runtime, "agent_backend", None) != "codex_app_server"
+                    or kind != "research" or not version_id):
+                return {"success": False, "errorCode": "subscription_required",
+                        "error": "本次研究无法使用指定的 Codex 订阅通道，未切换其他模型。"}
+            status = AgentBackendStatusService(config=runtime).chat_snapshot()
+            if (not status.get("available") or not status.get("isolation_verified")
+                    or status.get("route") != "chatgpt_subscription"
+                    or (requested_model and requested_model not in status.get("models", {}))):
+                return {"success": False, "errorCode": status.get("error_code") or "model_unavailable",
+                        "error": status.get("message") or "指定的 Codex 模型不可用，未切换其他模型。",
+                        "summary": {"requestedModel": requested_model, "agentBackend": "codex_app_server",
+                                    "route": status.get("route"), "isolationVerified": status.get("isolation_verified")}}
+            pinned = CodexResearch(requested_model, cancel_event)
         if version_id is not None:
             required_tool = "run_stock_research" if kind == "research" else "run_stock_screening"
             if required_tool not in bindings["toolIds"]:
@@ -1760,11 +1854,26 @@ class WorkspaceService:
                 if not isinstance(context, dict):
                     return {"success": False, "errorCode": "holding_context_required", "error": "持仓研究必须冻结并传入持仓数据。"}
                 workflow_inputs.update({"portfolioContext": context, "holdingResearch": True})
-            workflow = execute_research_workflow(
-                int(version_id), "research_report" if kind == "research" else "candidate_screening",
-                dict(workflow_inputs if kind == "research" else {}, reportLanguage=(task.get("config") or {}).get("reportLanguage", "zh")),
-                market=task.get("market"),
-            )
+            elif pinned:
+                # Single-stock prompts do not imply consent to attach ledger data.
+                workflow_inputs["portfolioContext"] = {}
+            from src.agent.codex_research import ACTIVE_CODEX_RESEARCH
+            token = ACTIVE_CODEX_RESEARCH.set(pinned)
+            try:
+                workflow = execute_research_workflow(
+                    int(version_id), "research_report" if kind == "research" else "candidate_screening",
+                    dict(workflow_inputs if kind == "research" else {}, reportLanguage=(task.get("config") or {}).get("reportLanguage", "zh")),
+                    market=task.get("market"),
+                )
+            finally:
+                ACTIVE_CODEX_RESEARCH.reset(token)
+            if pinned:
+                task = {**task, "codexReportReceipt": pinned.receipt}
+                if pinned.receipt.get("errorCode") or (workflow.get("status") == "success" and not pinned.verified()):
+                    self._set_run_stage(run_id, "workflow", "正式研究流程", "failed")
+                    return {"success": False, "errorCode": pinned.receipt.get("errorCode") or "subscription_required",
+                            "error": "本次正式报告未通过 Codex 订阅与隔离检查，未改用其他模型。",
+                            "summary": {"requestedModel": requested_model, "reportReceipt": pinned.receipt}}
             if cancel_event.is_set():
                 return {"success": False, "errorCode": "cancelled", "error": "任务已取消；已生成的分析历史仍保留。"}
             if workflow.get("status") != "success":
@@ -1797,15 +1906,37 @@ class WorkspaceService:
                     return {"success": False, "errorCode": "cancelled", "error": "候选深研已取消，已生成成果保留。"}
         expert_ids = self._expanded_expert_ids(bindings)
         if kind == "expert_review" or expert_ids:
-            return self._execute_expert_task(run_id, task, cancel_event, expert_ids, builtin_skills, custom_skill_instructions)
+            outcome = self._execute_expert_task(run_id, task, cancel_event, expert_ids, builtin_skills, custom_skill_instructions)
+            if pinned:
+                outcome.setdefault("summary", {}).update(
+                    requestedModel=requested_model, reportReceipt=pinned.receipt,
+                    interpretationFailed=not outcome.get("success"),
+                )
+            return outcome
         prompt = self._task_prompt(task)
         self._set_run_stage(run_id, "agent", "Agent 研究与解读", "running")
         result = self._call_agent(run_id, prompt, task, cancel_event, builtin_skills, custom_skill_instructions)
         self._set_run_stage(run_id, "agent", "Agent 研究与解读", "completed" if result.success else "failed")
+        receipt = {
+            "agentBackend": getattr(result, "backend", ""),
+            "model": getattr(result, "model", None),
+            "requestedModel": requested_model,
+            "route": getattr(result, "route", None),
+            "isolationVerified": getattr(result, "isolation_verified", None),
+            "reportReceipt": task.get("codexReportReceipt"),
+        }
         if not result.success:
-            return {"success": False, "errorCode": result.error_code, "error": result.error}
+            kept = bool(task.get("workflowResult"))
+            detail = (result.error or "Agent 执行失败。")
+            if kept:
+                detail = "正式策略结果已保留，后续解读失败。" + detail
+            return {"success": False, "errorCode": result.error_code, "error": detail,
+                    "summary": {**receipt, "interpretationFailed": kept}}
         self._store_task_artifacts(run_id, task, result.content)
-        return {"success": True, "warnings": (task.get("workflowResult") or {}).get("warnings", []), "summary": {"artifactTypes": [*TASK_ARTIFACTS[kind], *(["ResearchInterpretation"] if task.get("workflowResult") else [])], "agentBackend": result.backend, "model": result.model, "toolCallCount": len(result.tool_calls_log)}}
+        return {"success": True, "warnings": (task.get("workflowResult") or {}).get("warnings", []),
+                "summary": {**receipt, "artifactTypes": [*TASK_ARTIFACTS[kind],
+                            *(["ResearchInterpretation"] if task.get("workflowResult") else [])],
+                            "toolCallCount": len(result.tool_calls_log)}}
 
     def _research_screening_candidates(self, run_id, task, cancel_event, builtin_skills):
         from src.agent.tools.workflow_tools import execute_research_workflow
@@ -1815,6 +1946,13 @@ class WorkspaceService:
         candidates = (task["workflowResult"].get("result") or {}).get("candidates", [])
         reports = []
         seen = set()
+        # Screening itself is deterministic, but each deep-research candidate
+        # launches a separate single-stock pipeline. Keep its route explicit.
+        from src.agent.codex_research import ACTIVE_CODEX_RESEARCH, CodexResearch
+        from src.services.agent_backend_status_service import evaluate_agent_backend_config
+
+        use_codex = ((task.get("runContext") or {}).get("requestedBackend") == "codex_app_server"
+                     or getattr(get_config(), "agent_backend", None) == "codex_app_server")
         self._set_run_stage(run_id, "candidate_research", "候选逐股研究", "running")
         for candidate in candidates:
             if cancel_event.is_set() or len(reports) >= count:
@@ -1823,9 +1961,17 @@ class WorkspaceService:
             if not symbol or symbol in seen:
                 continue
             seen.add(symbol)
+            binding = CodexResearch(None, cancel_event) if use_codex else None
+            token = ACTIVE_CODEX_RESEARCH.set(binding)
             try:
+                if binding:
+                    runtime = get_config()
+                    if (getattr(runtime, "agent_backend", None) != "codex_app_server"
+                            or not evaluate_agent_backend_config(runtime)["available"]):
+                        raise WorkspaceError("subscription_required", "Codex 当前不可用，未改用其他模型。", 409)
                 report = execute_research_workflow(config["deepResearchVersionId"], "research_report", {
                     "symbol": symbol, "reportLanguage": config.get("reportLanguage", "zh"),
+                    **({"portfolioContext": {}} if binding else {}),
                     **({"skills": builtin_skills} if builtin_skills else {}),
                 }, market=task.get("market"))
             except (ToolExecutionCancelled, ToolExecutionDeadlineExceeded):
@@ -1834,7 +1980,13 @@ class WorkspaceService:
                 if cancel_event.is_set():
                     break
                 report = {"status": "failed", "message": str(exc)[:500]}
+            finally:
+                ACTIVE_CODEX_RESEARCH.reset(token)
+            if binding and report.get("status") == "success" and not binding.verified():
+                report = {"status": "failed", "message": "未确认 Codex 订阅与隔离回执，未采用此候选报告。"}
             entry = {"symbol": symbol, "name": candidate.get("name"), "screeningRank": candidate.get("rank"), "report": report}
+            if binding:
+                entry["reportReceipt"] = binding.receipt
             reports.append(entry)
             self._store_artifact(run_id, "CandidateResearch", f"{symbol} · 候选研究", entry)
         self._set_run_stage(run_id, "candidate_research", "候选逐股研究", "failed" if cancel_event.is_set() or any(item["report"].get("status") != "success" for item in reports) else "completed")
@@ -1856,13 +2008,27 @@ class WorkspaceService:
             builtin_skills = []
         elif task.get("discussionDeadline") is not None:
             bindings["toolIds"] = [name for name in bindings["toolIds"] if name not in {"run_stock_research", "run_stock_screening", "screen_stock_universe"}]
+        runtime = get_config()
+        model = (task.get("runContext") or {}).get("requestedModel")
+        pinned = bool(model or task.get("codexReportReceipt")
+                      or (task.get("runContext") or {}).get("requestedBackend") == "codex_app_server")
+        if pinned and getattr(runtime, "agent_backend", None) != "codex_app_server":
+            from src.agent.executor import AgentResult
+            return AgentResult(success=False, error_code="subscription_required", backend="codex_app_server",
+                               error="Codex 连接已变化，未切换至其他模型。", requested_model=model)
         executor = build_agent_chat_executor(
-            get_config(), skills=builtin_skills or None,
+            runtime, skills=builtin_skills or None,
             tool_ids=bindings["toolIds"],
             extra_skill_instructions="" if formal_result else custom_skill_instructions,
             external_tools=self.resolve_mcp_tool_definitions(bindings["mcpIds"]),
             frozen_skill_instructions=custom_skill_instructions if formal_result else None,
         )
+        if pinned:
+            if getattr(getattr(executor, "backend", None), "backend_id", None) != "codex_app_server":
+                from src.agent.executor import AgentResult
+                return AgentResult(success=False, error_code="subscription_required", backend="codex_app_server",
+                                   error="无法锁定 Codex 连接，已阻止其他模型执行。", requested_model=model)
+            executor.model = model
         if task.get("discussionDeadline") is not None:
             remaining = max(0.1, task["discussionDeadline"] - time.monotonic())
             executor.timeout_seconds = min(executor.timeout_seconds or remaining, remaining)
@@ -2820,11 +2986,13 @@ class WorkspaceSchedulerService:
     def _loop(self) -> None:
         from src.services.simulation_portfolio_service import SimulationPortfolioService
         from src.services.member_service import run_member_maintenance
+        from src.services.portfolio_daily_service import PortfolioDailyService
         from src.services.runtime_research_plan_service import RuntimeResearchPlanService
 
         steps = (
             ('workspace schedules', lambda: self.service_factory().run_due_schedules()),
             ('native simulation', lambda: SimulationPortfolioService().due()),
+            ('account briefs', lambda: PortfolioDailyService().tick()),
             ('member maintenance', run_member_maintenance),
             ('source rules research', lambda: RuntimeResearchPlanService().tick()),
         )

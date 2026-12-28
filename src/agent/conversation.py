@@ -23,9 +23,10 @@ class ConversationSession:
     created_at: datetime = field(default_factory=datetime.now)
     last_active: datetime = field(default_factory=datetime.now)
 
-    def add_message(self, role: str, content: str) -> int:
+    def add_message(self, role: str, content: str, *, codex_receipt: Optional[dict] = None) -> int:
         """Add a message to the session history."""
-        message_id = get_db().save_conversation_message(self.session_id, role, content)
+        kwargs = {"codex_receipt": codex_receipt} if codex_receipt else {}
+        message_id = get_db().save_conversation_message(self.session_id, role, content, **kwargs)
         self.last_active = datetime.now()
         return message_id
 
@@ -78,10 +79,10 @@ class ConversationManager:
 
             return self._sessions[key]
 
-    def add_message(self, session_id: str, role: str, content: str) -> int:
+    def add_message(self, session_id: str, role: str, content: str, *, codex_receipt: Optional[dict] = None) -> int:
         """Add a message to a session."""
         session = self.get_or_create(session_id)
-        return session.add_message(role, content)
+        return session.add_message(role, content, codex_receipt=codex_receipt)
 
     def add_user_message(
         self,

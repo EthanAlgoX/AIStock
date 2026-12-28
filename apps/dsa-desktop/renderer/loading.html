@@ -130,11 +130,20 @@
     <script>
       (function () {
         const params = new URLSearchParams(window.location.search);
+        if (params.has('recovering')) {
+          document.querySelector('.subtitle').textContent = '正在恢复本机后台服务';
+          document.querySelector('.status span:last-child').textContent = '行情监测、提醒和日报暂时中断。';
+          document.querySelector('.tips').textContent = '后台恢复后将自动重新连接，连续失败三次后停止重试。';
+          return;
+        }
         const error = params.get('error');
         if (!error) return;
+        document.querySelector('.subtitle').textContent = '本机后台服务不可用';
+        document.querySelector('.status').style.display = 'none';
+        document.querySelector('.tips').style.display = 'none';
         const box = document.getElementById('errorBox');
         if (!box) return;
-        box.textContent = `Error: ${decodeURIComponent(error)}`;
+        box.textContent = error;
         box.style.display = 'block';
       })();
     </script>

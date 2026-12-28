@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import logging
 import time
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
+from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING, Callable
 from enum import Enum
 
 from src.config import Config, get_config
@@ -31,6 +32,7 @@ from src.notification_routing import (
     split_notification_route_channels,
 )
 from src.notification_contracts import is_feishu_static_configured
+from src.notification_targets import bound_custom_sender
 from src.notification_noise import (
     NotificationNoiseDecision,
     evaluate_notification_noise,
@@ -212,6 +214,14 @@ class ChannelAttemptResult:
     latency_ms: Optional[int] = None
     diagnostics: Optional[str] = None
 
+    @property
+    def receipt_unknown(self) -> bool:
+        # A legacy sender's bare False can include a timeout after the
+        # receiver committed. It is not a confirmed refusal.
+        return not self.success and self.error_code in {
+            "send_failed", "exception", "timeout", "read_timeout", "connection_lost", "receipt_missing",
+        }
+
 
 @dataclass
 class NotificationDispatchResult:
@@ -294,7 +304,10 @@ class NotificationService(
 
         检测所有已配置的渠道，推送时会向所有渠道发送
         """
-        config = get_config()
+        # A reload replaces the configuration object. Keep the scoped provider
+        # so a later webhook can check its original binding against live settings.
+        self._config_provider = get_config
+        config = self._config_provider()
         self._config = config
         self._source_message = source_message
         self._context_channels: List[str] = []
@@ -2592,6 +2605,9 @@ class NotificationService(
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
         channels: Optional[List[NotificationChannel]] = None,
+        custom_targets: Optional[Dict[str, str]] = None,
+        durable_delivery: bool = False,
+        authorize_target: Optional[Callable[[], bool]] = None,
     ) -> NotificationDispatchResult:
         """
         Send a notification and return per-channel diagnostics.
@@ -2613,6 +2629,9 @@ class NotificationService(
             dedup_key: 可选稳定去重 key；未设置时使用内容 hash
             cooldown_key: 可选冷却 key；未设置时使用路由/级别默认 key
             structured_payload: 可选的个股或市场结构化结果，仅用于图片模板精确填充
+            custom_targets: 已绑定的自定义渠道目标及配置指纹，逐个返回受理状态
+            durable_delivery: 逐条登记的告警和账户日报在回执不明时禁止发送器自动重发
+            authorize_target: 每个静态目标发送前复核授权，撤销后跳过其余目标并保留已有回执
 
         Returns:
             Structured dispatch diagnostics.
@@ -2740,11 +2759,57 @@ class NotificationService(
         fail_count = 0
         channel_results: List[ChannelAttemptResult] = []
 
+        # Keep routing, noise reservations and rendering at the logical dispatch
+        # level. Only callers requesting individual webhook receipts split CUSTOM.
+        targets = []
         for channel in target_channels:
+            if channel == NotificationChannel.CUSTOM and custom_targets is not None:
+                targets.extend((channel, name, binding) for name, binding in custom_targets.items())
+            else:
+                targets.append((channel, channel.value, None))
+        for index, (channel, name, binding) in enumerate(targets):
+            if authorize_target is not None:
+                try:
+                    allowed = authorize_target()
+                except Exception:
+                    logger.warning("Unable to verify notification authorization")
+                    allowed = False
+                if not allowed:
+                    # An earlier recipient may have accepted the message. Keep
+                    # its receipt and account for each remaining unsent target.
+                    fail_count += len(targets) - index
+                    channel_results.extend(ChannelAttemptResult(skipped, False, "authorization_changed")
+                                           for _, skipped, _ in targets[index:])
+                    break
             channel_name = ChannelDetector.get_channel_name(channel)
             started_at = time.monotonic()
             try:
-                result = self._send_to_static_channel(
+                sender = self
+                if channel == NotificationChannel.CUSTOM and custom_targets is not None:
+                    sender = bound_custom_sender(self, name, binding)
+                    if sender is not None and route_type == "report":
+                        # Track HTTP rejections for single-address briefs too.
+                        # Preserve conservative legacy single-address alerts.
+                        sender._custom_http_refused = False
+                elif channel == NotificationChannel.FEISHU and self._feishu_url and route_type in {"alert", "report"}:
+                    # Keep receipt state local to this dispatch, including
+                    # when the same notification service is used concurrently.
+                    sender = copy(self)
+                    sender._feishu_receipts = []
+                elif durable_delivery and channel in {
+                    NotificationChannel.WECHAT, NotificationChannel.DINGTALK,
+                    NotificationChannel.DISCORD, NotificationChannel.TELEGRAM,
+                }:
+                    # Scope retry policy and chunk receipts to this attempt.
+                    # A concurrent ordinary notification can reuse this service.
+                    sender = copy(self)
+                    sender._durable_delivery = True
+                    sender._robot_receipts = []
+                if sender is None:
+                    fail_count += 1
+                    channel_results.append(ChannelAttemptResult(name, False, "channel_changed"))
+                    continue
+                result = sender._send_to_static_channel(
                     channel,
                     content,
                     image_bytes=image_bytes,
@@ -2758,27 +2823,37 @@ class NotificationService(
                     success_count += 1
                 else:
                     fail_count += 1
+                error = "http_error" if sender._custom_http_refused else "send_failed"
+                if getattr(sender, "_feishu_receipts", None) == [False]:
+                    error = "channel_rejected"
+                # A mixed or unacknowledged set of chunks may have reached the
+                # recipient. Only explicit rejection of every chunk permits retry
+                # without acknowledging the risk of duplicate delivery.
+                robot_receipts = getattr(sender, "_robot_receipts", None)
+                if robot_receipts and all(receipt is False for receipt in robot_receipts):
+                    error = "channel_rejected"
                 channel_results.append(
                     ChannelAttemptResult(
-                        channel=channel.value,
+                        channel=name,
                         success=bool(result),
-                        error_code=None if result else "send_failed",
+                        error_code=None if result else error,
                         retryable=not bool(result),
                         latency_ms=latency_ms,
                     )
                 )
 
             except Exception as e:
-                logger.error(f"{channel_name} 发送失败: {e}")
+                detail = type(e).__name__ if channel == NotificationChannel.CUSTOM else str(e)
+                logger.error("%s 发送失败: %s", channel_name, detail)
                 fail_count += 1
                 channel_results.append(
                     ChannelAttemptResult(
-                        channel=channel.value,
+                        channel=name,
                         success=False,
                         error_code="exception",
                         retryable=True,
                         latency_ms=int((time.monotonic() - started_at) * 1000),
-                        diagnostics=self._sanitize_notification_diagnostics(str(e)),
+                        diagnostics=self._sanitize_notification_diagnostics(detail),
                     )
                 )
 

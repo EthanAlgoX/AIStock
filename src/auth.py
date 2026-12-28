@@ -21,6 +21,7 @@ import time
 import re
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -163,14 +164,32 @@ def register_account(email: str, password: str, confirmation: str, current: str,
                 logger.warning('Could not remove consumed bootstrap token file')
 
 
+def _retire_inbox_grants(changed_at: datetime) -> None:
+    """Keep the device list aligned with already-invalidated credentials."""
+    try:
+        # First-time setup and offline password recovery need no database.
+        if access_mode() != "server" or not Path(os.getenv("DATABASE_PATH", "./data/stock_analysis.db")).is_file():
+            return
+        from src.services.inbox_devices import retire_before
+
+        retire_before(changed_at)
+    except Exception:
+        # A write failure cannot restore access or undo an account change.
+        logger.warning("Could not retire invalidated inbox device records", exc_info=True)
+
+
 def update_account_email(email: str, current: str) -> None:
     email = normalize_email(email)
     with account_write_lock():
         if not account_email() or not verify_stored_password(current):
             raise ValueError('credentials_invalid')
         data = json.loads(_get_credential_path().read_text())
+        if data['email'] == email:
+            return
         data['email'] = email
+        changed_at = datetime.now(timezone.utc).replace(tzinfo=None)
         _atomic_private_write(_get_credential_path(), json.dumps(data))
+    _retire_inbox_grants(changed_at)
 
 
 def replace_account_password(password: str, current: Optional[str] = None) -> Optional[str]:
@@ -188,8 +207,10 @@ def replace_account_password(password: str, current: Optional[str] = None) -> Op
             salt = secrets.token_bytes(32)
             derived = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, PBKDF2_ITERATIONS)
             content = base64.b64encode(salt).decode() + ':' + base64.b64encode(derived).decode()
+        changed_at = datetime.now(timezone.utc).replace(tzinfo=None)
         _atomic_private_write(_get_credential_path(), content)
         refresh_auth_state()
+    _retire_inbox_grants(changed_at)
     return None
 
 # Lazy-loaded state
@@ -251,8 +272,10 @@ def rotate_session_secret() -> bool:
         tmp_path = secret_path.with_suffix(".tmp")
         tmp_path.write_bytes(new_secret)
         tmp_path.chmod(0o600)
+        changed_at = datetime.now(timezone.utc).replace(tzinfo=None)
         tmp_path.replace(secret_path)
         _session_secret = new_secret
+        _retire_inbox_grants(changed_at)
         logger.info("Session secret rotated successfully")
         return True
     except OSError as e:
@@ -508,6 +531,15 @@ def change_password(current: str, new: str) -> Optional[str]:
     except OSError as e:
         logger.error("Failed to write credential file: %s", e)
         return "密码保存失败"
+
+
+def inbox_device_digest(purpose: str, token: str) -> Optional[str]:
+    """Separate device credentials from login cookies, sharing password rotation."""
+    secret = _get_session_secret()
+    if not secret or access_mode() != "server":
+        return None
+    payload = f"inbox-device-v1:{purpose}:{token}".encode()
+    return hmac.new(secret, payload, hashlib.sha256).hexdigest()
 
 
 def create_session() -> str:

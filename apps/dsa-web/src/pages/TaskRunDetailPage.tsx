@@ -11,6 +11,7 @@ import { workspaceApi, type WorkspaceArtifact, type WorkspaceRun } from "../api/
 import { AppPage, PageHeader } from "../components/common";
 import { ReportMarkdownBody } from "../components/report/ReportMarkdownBody";
 import WorkflowArtifact from "../components/agent/WorkflowArtifact";
+import ResearchExecutionReceipt from "../components/agent/ResearchExecutionReceipt";
 import RunStages from "../components/agent/RunStages";
 import { cn } from "../utils/cn";
 
@@ -103,7 +104,11 @@ export default function TaskRunDetailPage() {
         // The backend resolves the latest available methods for this new task.
         delete nextConfig.methodSnapshot;
         const task = await workspaceApi.createTask({ kind: run.kind, name, market, objective, subject, config: nextConfig, capabilities });
-        const next = await workspaceApi.runTask(task.id);navigate(`/runs/${next.id}`);
+        const context = (run.taskSnapshot as { runContext?: { requestedModel?: string } }).runContext;
+        const next = context?.requestedModel
+          ? await workspaceApi.runTask(task.id, context.requestedModel, task.version, task.kind)
+          : await workspaceApi.runTask(task.id);
+        navigate(`/runs/${next.id}`);
       }
     } catch {setActionError("操作未确认，请检查运行列表后重试；原运行记录已保留。");}
     finally {setActing(false);}
@@ -140,6 +145,7 @@ export default function TaskRunDetailPage() {
       </section>
       <RunStages run={run} />
       {run.outcome && <p role="status" className={`text-sm leading-6 ${statusTone}`}>{uiLiteral(run.outcome.message)}</p>}
+      <ResearchExecutionReceipt run={run} />
       {run.errorMessage ? <p role="alert" className="rounded-[12px] border border-danger/25 bg-danger/5 px-4 py-3 text-sm text-danger">{uiLiteral(formatTradingError(run.errorMessage))}</p> : null}
 
       <section className="overflow-hidden rounded-[12px] border border-border bg-card" aria-labelledby="run-context-title">

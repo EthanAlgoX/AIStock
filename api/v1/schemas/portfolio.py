@@ -288,6 +288,8 @@ class PortfolioRiskResponse(BaseModel):
     account_id: Optional[int] = None
     cost_method: str
     currency: str
+    data_quality: str = "ok"
+    limitations: List[str] = Field(default_factory=list)
     thresholds: Dict[str, Any] = Field(default_factory=dict)
     concentration: Dict[str, Any] = Field(default_factory=dict)
     sector_concentration: Dict[str, Any] = Field(default_factory=dict)

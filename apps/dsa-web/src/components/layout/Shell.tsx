@@ -5,6 +5,7 @@ import { Outlet, useLocation } from "react-router-dom";
 import { useUiLanguage } from "../../contexts/UiLanguageContext";
 import { Drawer } from "../common/Drawer";
 import { MobilePrimaryNav, ShellHeader, WorkspaceSectionNav, workspaceSections } from "./ShellHeader";
+import { ConnectionNotice } from "./WebAppControls";
 import { SidebarNav } from "./SidebarNav";
 
 type ShellProps = {
@@ -22,6 +23,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
       <a href="#workspace-content" className="skip-to-content">{localize("跳至主要内容", "Skip to content")}</a>
       <ShellHeader onOpenMenu={() => setMenuOpen(true)} />
       <WorkspaceSectionNav />
+      <ConnectionNotice />
 
       <div className="app-shell-body">
         <main id="workspace-content" tabIndex={-1} className="app-main">

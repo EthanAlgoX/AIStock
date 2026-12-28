@@ -96,6 +96,7 @@ class FeishuSender:
         """
         # -- Webhook mode --
         self._feishu_url = getattr(config, "feishu_webhook_url", None)
+        self._feishu_receipts: Optional[list[Optional[bool]]] = None
         self._feishu_secret = (getattr(config, "feishu_webhook_secret", None) or "").strip()
         self._feishu_keyword = (getattr(config, "feishu_webhook_keyword", None) or "").strip()
         self._feishu_max_bytes = getattr(config, "feishu_max_bytes", 20000)
@@ -595,7 +596,8 @@ class FeishuSender:
         prepared_content = self._apply_keyword_prefix(content)
         security_fields = self._build_security_fields()
 
-        def _post_payload(payload: Dict[str, Any]) -> bool:
+        def _post_payload(payload: Dict[str, Any]) -> Optional[bool]:
+            """False means a confirmed rejection. None means no trustworthy receipt."""
             request_payload = dict(payload)
             request_payload.update(security_fields)
             try:
@@ -604,41 +606,36 @@ class FeishuSender:
                     json=request_payload,
                     timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
                     verify=self._webhook_verify_ssl,
+                    allow_redirects=False,
                 )
-            except (requests.exceptions.ConnectionError,
-                     requests.exceptions.Timeout,
-                     requests.exceptions.RequestException) as e:
-                logger.error("飞书 Webhook 网络请求异常: %s", e)
+            except requests.exceptions.RequestException as exc:
+                logger.error("飞书 Webhook 网络请求异常: %s", type(exc).__name__)
+                return None
+            if response.status_code != 200:
+                logger.error("飞书 Webhook 请求失败: HTTP %d", response.status_code)
+                return None
+            try:
+                result = response.json()
+            except (ValueError, AttributeError):
+                logger.error("飞书 Webhook 返回非 JSON 响应")
+                return None
+            codes = [result[k] for k in ("code", "StatusCode") if k in result] if isinstance(result, dict) else []
+            if not codes or any(type(code) is not int or code != codes[0] for code in codes):
+                logger.error("飞书 Webhook 回执缺少有效状态码")
+                return None
+            if codes[0] != 0:
+                logger.error("飞书 Webhook 返回错误 [code=%d]", codes[0])
                 return False
-            if response.status_code == 200:
-                try:
-                    result = response.json()
-                except (ValueError, AttributeError):
-                    logger.error("飞书 Webhook 返回非 JSON 响应: %s", response.text[:200])
-                    return False
-                if not isinstance(result, dict):
-                    logger.error("飞书 Webhook 返回非预期格式: %s", type(result).__name__)
-                    return False
-                code = result.get("code") if "code" in result else result.get("StatusCode")
-                if code == 0:
-                    logger.info("飞书 Webhook 消息发送成功")
-                    return True
-                logger.error(
-                    "飞书 Webhook 返回错误 [code=%s]: %s",
-                    code,
-                    result.get("msg") or result.get("StatusMessage", "未知错误"),
-                )
-                return False
-            logger.error("飞书 Webhook 请求失败: HTTP %d", response.status_code)
-            return False
+            logger.info("飞书 Webhook 消息发送成功")
+            return True
 
         card_payload = {"msg_type": "interactive", "card": self._build_card_body(prepared_content)}
 
-        if _post_payload(card_payload):
-            return True
-
-        text_payload = {
-            "msg_type": "text",
-            "content": {"text": prepared_content},
-        }
-        return _post_payload(text_payload)
+        # A dropped ACK can follow a successfully delivered card. Only an
+        # explicit API rejection permits a second POST in another format.
+        receipt = _post_payload(card_payload)
+        if receipt is False:
+            receipt = _post_payload({"msg_type": "text", "content": {"text": prepared_content}})
+        if self._feishu_receipts is not None:
+            self._feishu_receipts.append(receipt)
+        return receipt is True

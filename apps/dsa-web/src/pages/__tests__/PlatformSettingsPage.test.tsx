@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
 import PlatformSettingsPage from '../PlatformSettingsPage';
 
-const { load, save, resetDraft, setDraftValue, refreshAfterExternalSave } = vi.hoisted(() => ({
+const { load, save, resetDraft, setDraftValue, refreshAfterExternalSave, version } = vi.hoisted(() => ({
+  version: vi.fn(() => 'v1'),
   load: vi.fn(),
   save: vi.fn(),
   resetDraft: vi.fn(),
@@ -16,7 +17,7 @@ const { load, save, resetDraft, setDraftValue, refreshAfterExternalSave } = vi.h
 vi.mock('../../hooks', () => ({
   useAuth: () => ({ passwordChangeable: false }),
   useSystemConfig: () => ({
-    configVersion: 'v1',
+    configVersion: version(),
     maskToken: '******',
     llmModelProviders: ['openai'],
     itemsByCategory: {
@@ -26,7 +27,10 @@ vi.mock('../../hooks', () => ({
         { key: 'HTTP_PROXY', value: '', schema: { category: 'system' } },
         { key: 'SCHEDULE_ENABLED', value: 'true', schema: { category: 'system' } },
       ],
-      agent: [{ key: 'AGENT_MODE', value: 'true', schema: { category: 'agent' } }],
+      agent: [
+        ['AGENT_MODE', 'true'], ['AGENT_BACKEND', 'codex_app_server'], ['AGENT_ARCH', 'single'],
+        ['AGENT_ORCHESTRATOR_TIMEOUT_S', '180'], ['AGENT_RUNTIME_API_KEY', ''], ['AGENT_RUNTIME_API_BASE', ''],
+      ].map(([key, value]) => ({ key, value, schema: { category: 'agent' } })),
       backtest: [{ key: 'BACKTEST_DAYS', value: '30', schema: { category: 'backtest' } }],
     },
     issueByKey: {},
@@ -50,6 +54,8 @@ vi.mock('../../hooks', () => ({
 }));
 
 vi.mock('../../components/settings', () => ({
+  AgentBackendStatusPanel: ({ selectedBackend, items }: { selectedBackend: string; items: unknown[] }) =>
+    <div data-testid="connection">{selectedBackend} {items.length}</div>,
   AuthSettingsCard: () => <div>认证设置</div>,
   ChangePasswordCard: () => <div>修改密码</div>,
   GenerationBackendStatusPanel: () => <div>模型后端状态</div>,
@@ -87,6 +93,25 @@ describe('PlatformSettingsPage', () => {
     vi.clearAllMocks();
     load.mockResolvedValue(true);
     save.mockResolvedValue({ success: true });
+  });
+
+  it('keeps the system form unmounted until the initial configuration request starts', () => {
+    version.mockReturnValueOnce('');
+    renderPage('/settings?tab=system');
+    expect(load).toHaveBeenCalled();
+    expect(screen.getByText('读取中')).toBeVisible();
+    expect(screen.queryByText('HTTP_PROXY')).not.toBeInTheDocument();
+  });
+
+  it.each(['tab=agent', 'category=agent'])('opens Agent connections via %s with only relevant drafts', (query) => {
+    renderPage('/settings?' + query);
+    expect(screen.getByRole('button', { name: /Agent 接入/ })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByTestId('connection')).toHaveTextContent('codex_app_server 0');
+    for (const key of ['AGENT_MODE', 'AGENT_BACKEND', 'AGENT_ARCH', 'AGENT_ORCHESTRATOR_TIMEOUT_S']) {
+      expect(screen.getByText(key)).toBeVisible();
+    }
+    expect(screen.queryByText('AGENT_RUNTIME_API_KEY')).not.toBeInTheDocument();
+    expect(screen.queryByText('模型通道编辑器')).not.toBeInTheDocument();
   });
 
   it('focuses channel setup on entry from the assistant and clears the shortcut on tab switch', () => {

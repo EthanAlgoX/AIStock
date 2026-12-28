@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 
+from tests.alert_clock import market_clock
 from src.config import Config
 from src.notification import ChannelAttemptResult, NotificationDispatchResult
 from src.services.alert_indicators import (
@@ -30,6 +31,10 @@ from src.storage import DatabaseManager
 
 
 class AlertIndicatorHelperTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(market_clock())
+
+
     def test_required_bars_and_requested_days_are_stable(self) -> None:
         cases = {
             "ma_price_cross": ({"window": 20, "direction": "above"}, 21),
@@ -68,7 +73,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "TEST",
             ma_params,
             pd.DataFrame({
-                "date": pd.date_range("2026-01-01", periods=3),
+                "date": pd.bdate_range(end="2026-05-15", periods=3),
                 "close": [10, 9, 12],
             }),
         )
@@ -77,7 +82,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "TEST",
             ma_params,
             pd.DataFrame({
-                "date": pd.date_range("2026-01-01", periods=3),
+                "date": pd.bdate_range(end="2026-05-15", periods=3),
                 "close": [10, 12, 13],
             }),
         )
@@ -103,7 +108,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "rsi_threshold",
             "TEST",
             rsi_params,
-            pd.DataFrame({"日期": pd.date_range("2026-01-01", periods=3), "收盘": [10, 9, 11]}),
+            pd.DataFrame({"日期": pd.bdate_range(end="2026-05-15", periods=3), "收盘": [10, 9, 11]}),
         )
 
         macd_params = normalize_indicator_parameters("macd_cross", {
@@ -117,7 +122,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "TEST",
             macd_params,
             pd.DataFrame({
-                "date": pd.date_range("2026-01-01", periods=7),
+                "date": pd.bdate_range(end="2026-05-15", periods=7),
                 "close": [10, 9, 8, 7, 6, 5, 10],
             }),
         )
@@ -134,7 +139,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "TEST",
             kdj_params,
             pd.DataFrame({
-                "date": pd.date_range("2026-01-01", periods=len(kdj_close)),
+                "date": pd.bdate_range(end="2026-05-15", periods=len(kdj_close)),
                 "high": [value + 1 for value in kdj_close],
                 "low": [value - 1 for value in kdj_close],
                 "close": kdj_close,
@@ -152,7 +157,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "TEST",
             cci_params,
             pd.DataFrame({
-                "date": pd.date_range("2026-01-01", periods=len(cci_close)),
+                "date": pd.bdate_range(end="2026-05-15", periods=len(cci_close)),
                 "high": [value + 1 for value in cci_close],
                 "low": [value - 1 for value in cci_close],
                 "close": cci_close,
@@ -173,14 +178,14 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "cci_threshold",
             "TEST",
             normalize_indicator_parameters("cci_threshold", {"period": 3, "threshold": 100}),
-            pd.DataFrame({"date": pd.date_range("2026-01-01", periods=4), "close": [1, 2, 3, 4]}),
+            pd.DataFrame({"date": pd.bdate_range(end="2026-05-15", periods=4), "close": [1, 2, 3, 4]}),
         )
         partial = evaluate_indicator_alert(
             "ma_price_cross",
             "TEST",
             normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"}),
             pd.DataFrame({
-                "date": [date(2026, 5, 16), date(2026, 5, 17), date(2026, 5, 18), date(2026, 5, 19)],
+                "date": [date(2026, 5, 14), date(2026, 5, 15), date(2026, 5, 18), date(2026, 5, 19)],
                 "close": [10, 9, 12, 8],
             }),
             now=pd.Timestamp("2026-05-19 15:00:00").to_pydatetime(),
@@ -197,7 +202,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "TEST",
             normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"}),
             pd.DataFrame({
-                "date": [date(2026, 5, 16), date(2026, 5, 17), date(2026, 5, 18), "not-a-date"],
+                "date": [date(2026, 5, 14), date(2026, 5, 15), date(2026, 5, 18), "not-a-date"],
                 "close": [10, 11, 12, 8],
             }),
             now=pd.Timestamp("2026-05-19 15:00:00").to_pydatetime(),
@@ -223,8 +228,17 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
         self.assertEqual(result.data_timestamp, pd.Timestamp("2026-05-18").to_pydatetime())
 
 
+def _live_price_sequence():
+    """Distinct ticks so delivery/cooldown tests do not replay the same quote."""
+    return AsyncMock(side_effect=[
+        SimpleNamespace(price=1810.0, provider_timestamp=f"2026-05-18T09:59:{second:02d}+08:00")
+        for second in range(50, 60)
+    ])
+
+
 class AlertWorkerTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(market_clock())
         self.temp_dir = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.temp_dir.name)
         self.env_path = self.data_dir / ".env"
@@ -342,7 +356,7 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             stats = worker.run_once()
 
@@ -372,7 +386,7 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             stats = worker.run_once()
 
@@ -407,7 +421,7 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             worker.run_once()
             worker.run_once()
@@ -478,7 +492,7 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             stats = worker.run_once()
 
@@ -541,7 +555,7 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         async def _quote(_monitor, stock_code):
             seen_codes.append(stock_code)
-            return SimpleNamespace(price=1810.0)
+            return SimpleNamespace(price=1810.0, provider_timestamp="2026-05-18T10:00:00+08:00")
 
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
         with patch("src.agent.events.EventMonitor._get_realtime_quote", new=_quote):
@@ -606,8 +620,8 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         async def _quote(_monitor, stock_code):
             if stock_code == "300750":
-                return {"pct_chg": "-3.75%"}
-            return SimpleNamespace(price=1810.0)
+                return {"provider_timestamp": "2026-05-18T10:00:00+08:00", "pct_chg": "-3.75%"}
+            return SimpleNamespace(price=1810.0, provider_timestamp="2026-05-18T10:00:00+08:00")
 
         worker = AlertWorker(
             config_provider=lambda: self._config(legacy_rules),
@@ -629,7 +643,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         notifier = self._notifier()
 
         async def _quote(_monitor, _stock_code):
-            return SimpleNamespace(price=1810.0)
+            return SimpleNamespace(price=1810.0, provider_timestamp="2026-05-18T10:00:00+08:00")
 
         worker = AlertWorker(
             config_provider=lambda: self._config(legacy_rules),
@@ -647,7 +661,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         triggers = self._triggers(status="triggered")
         self.assertEqual(len(triggers), 2)
         self.assertTrue(all(item["rule_id"] is None for item in triggers))
-        self.assertTrue(all(item["data_timestamp"] is None for item in triggers))
+        self.assertTrue(all(item["data_timestamp"] == "2026-05-18T10:00:00" for item in triggers))
         notifier.send_with_results.assert_called_once()
 
     def test_legacy_json_parse_failure_does_not_crash_or_block_persisted_rules(self) -> None:
@@ -658,7 +672,7 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             stats = worker.run_once()
 
@@ -715,8 +729,9 @@ class AlertWorkerTestCase(unittest.TestCase):
         ):
             stats = worker.run_once()
 
-        self.assertEqual(stats["triggered"], 1)
-        triggers = self._triggers(rule_id=rule["id"], status="triggered")
+        self.assertEqual(stats["triggered"], 0)
+        self.assertEqual(stats["skipped"], 1)
+        triggers = self._triggers(rule_id=rule["id"], status="skipped")
         self.assertEqual(len(triggers), 1)
         self.assertEqual(triggers[0]["data_timestamp"], "2026-05-17T00:00:00")
 
@@ -727,14 +742,14 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0, quote_time="2026-05-17 15:00:00")),
+            new=AsyncMock(return_value=SimpleNamespace(price=1810.0, quote_time="2026-05-18 10:00:00")),
         ):
             stats = worker.run_once()
 
         self.assertEqual(stats["triggered"], 1)
         triggers = self._triggers(rule_id=rule["id"], status="triggered")
         self.assertEqual(len(triggers), 1)
-        self.assertEqual(triggers[0]["data_timestamp"], "2026-05-17T15:00:00")
+        self.assertEqual(triggers[0]["data_timestamp"], "2026-05-18T10:00:00")
 
     def test_ambiguous_numeric_quote_timestamp_is_not_written_as_epoch(self) -> None:
         rule = self._create_rule(target="600519")
@@ -747,8 +762,9 @@ class AlertWorkerTestCase(unittest.TestCase):
         ):
             stats = worker.run_once()
 
-        self.assertEqual(stats["triggered"], 1)
-        triggers = self._triggers(rule_id=rule["id"], status="triggered")
+        self.assertEqual(stats["triggered"], 0)
+        self.assertEqual(stats["skipped"], 1)
+        triggers = self._triggers(rule_id=rule["id"], status="skipped")
         self.assertEqual(len(triggers), 1)
         self.assertIsNone(triggers[0]["data_timestamp"])
 
@@ -989,7 +1005,7 @@ class AlertWorkerTestCase(unittest.TestCase):
             ),
             (
                 pd.DataFrame({
-                    "date": [date(2026, 5, 14), date(2026, 5, 15), date(2026, 5, 16)],
+                    "date": [date(2026, 5, 14), date(2026, 5, 15), date(2026, 5, 18)],
                     "close": [10, 9, 12],
                 }),
                 "unit-test",
@@ -1003,7 +1019,8 @@ class AlertWorkerTestCase(unittest.TestCase):
         with patch("data_provider.DataFetcherManager", return_value=manager), \
              patch("src.services.alert_service.asyncio.to_thread", new=_run_inline):
             first = worker.run_once()
-            second = worker.run_once()
+            with market_clock("2026-05-18T15:01:00+08:00"):
+                second = worker.run_once()
 
         self.assertEqual(first["recorded"], 1)
         self.assertEqual(second["recorded"], 1)
@@ -1011,7 +1028,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(len(triggers), 2)
         self.assertEqual(
             {item["data_timestamp"] for item in triggers},
-            {"2026-05-15T00:00:00", "2026-05-16T00:00:00"},
+            {"2026-05-15T00:00:00", "2026-05-18T00:00:00"},
         )
 
     def test_cooldown_zero_reuses_same_trigger_history_but_keeps_notifications(self) -> None:
@@ -1294,7 +1311,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         async def _quote(_monitor, stock_code):
             if stock_code == "600519":
                 raise RuntimeError("token=secret-token failed at https://example.com/webhook")
-            return {"pct_chg": "-3.25%"}
+            return {"provider_timestamp": "2026-05-18T10:00:00+08:00", "pct_chg": "-3.25%"}
 
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
         with patch("src.agent.events.EventMonitor._get_realtime_quote", new=_quote):
@@ -1320,8 +1337,8 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         async def _quote(_monitor, stock_code):
             if stock_code == "600519":
-                return SimpleNamespace(price=1810.0)
-            return {"pct_chg": "-3.25%"}
+                return SimpleNamespace(price=1810.0, provider_timestamp="2026-05-18T10:00:00+08:00")
+            return {"provider_timestamp": "2026-05-18T10:00:00+08:00", "pct_chg": "-3.25%"}
 
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
         with patch("src.agent.events.EventMonitor._get_realtime_quote", new=_quote):
@@ -1351,7 +1368,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=FakeNotifier())
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             stats = worker.run_once()
 
@@ -1385,7 +1402,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=FakeNotifier())
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             stats = worker.run_once()
 
@@ -1422,7 +1439,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=FakeNotifier())
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             first = worker.run_once()
             second = worker.run_once()
@@ -1447,26 +1464,28 @@ class AlertWorkerTestCase(unittest.TestCase):
             parameters={"direction": "down", "change_pct": 3.0},
         )
         notifier = self._notifier()
-        original_create_trigger = self.service.repo.create_trigger
+        original_create_trigger = self.service.repo.add_trigger
 
-        def _create_trigger(fields):
+        def _create_trigger(session, fields):
             if fields["target"] == "600519":
                 raise RuntimeError("database locked")
-            return original_create_trigger(fields)
+            return original_create_trigger(session, fields)
 
         async def _quote(_monitor, stock_code):
             if stock_code == "600519":
-                return SimpleNamespace(price=1810.0)
-            return {"pct_chg": "-3.25%"}
+                return SimpleNamespace(price=1810.0, provider_timestamp="2026-05-18T10:00:00+08:00")
+            return {"provider_timestamp": "2026-05-18T10:00:00+08:00", "pct_chg": "-3.25%"}
 
         worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
-        with patch.object(self.service.repo, "create_trigger", side_effect=_create_trigger), \
+        with patch.object(self.service.repo, "add_trigger", side_effect=_create_trigger), \
              patch("src.agent.events.EventMonitor._get_realtime_quote", new=_quote):
             stats = worker.run_once()
 
         self.assertEqual(stats["triggered"], 2)
         self.assertEqual(stats["recorded"], 1)
-        self.assertEqual(stats["notified"], 2)
+        self.assertEqual(stats["notified"], 1)
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(notifier.send_with_results.call_count, 1)
         triggers = self._triggers(status="triggered")
         self.assertEqual(len(triggers), 1)
         self.assertEqual(triggers[0]["target"], "300750")
@@ -1485,7 +1504,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         )
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             worker.run_once()
             now["value"] += 30
@@ -1517,7 +1536,7 @@ class AlertWorkerTestCase(unittest.TestCase):
             side_effect=RuntimeError("database locked token=secret-token"),
         ), patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             first = worker.run_once()
             now["value"] += 10
@@ -1553,7 +1572,7 @@ class AlertWorkerTestCase(unittest.TestCase):
             side_effect=RuntimeError("database locked"),
         ), patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             first = worker.run_once()
             now["value"] += 10
@@ -1581,7 +1600,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         )
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             worker.run_once()
             now["value"] += 10
@@ -1605,7 +1624,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         )
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             worker.run_once()
             now["value"] += 10
@@ -1634,7 +1653,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         )
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+            new=_live_price_sequence(),
         ):
             first = worker.run_once()
             now["value"] += 10
@@ -1666,7 +1685,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         now = {"value": 1000.0}
 
         async def _quote(_monitor, _stock_code):
-            return SimpleNamespace(price=11.0)
+            return SimpleNamespace(price=11.0, provider_timestamp="2026-05-18T10:00:00+08:00")
 
         worker = AlertWorker(
             config_provider=lambda: config,

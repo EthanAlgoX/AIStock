@@ -1,0 +1,39 @@
+.app-connection-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .625rem;
+  padding: .25rem 1rem;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  border-bottom: 1px solid hsl(var(--border));
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+.app-connection-notice svg,
+.app-connection-notice button { flex-shrink: 0; }
+.app-connection-notice button {
+  min-width: 44px;
+  min-height: 44px;
+  color: hsl(var(--primary));
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+@media (max-width: 1023px) {
+  .app-shell { --workspace-command-height: calc(3.5rem + env(safe-area-inset-top, 0px)); }
+  .app-shell .workspace-command-bar {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-left: max(.5rem, env(safe-area-inset-left, 0px));
+    padding-right: max(.5rem, env(safe-area-inset-right, 0px));
+  }
+  .mobile-workspace-nav {
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  .mobile-workspace-link { overflow-wrap: anywhere; }
+  .workspace-navigation { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .workspace-navigation-links { overscroll-behavior: contain; }
+}
+@media (max-width: 360px) {
+  .workspace-brand > span:last-child { display: none; }
+}

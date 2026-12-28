@@ -17,7 +17,9 @@ from tests.test_jev_decisions import http_result
 
 
 @pytest.fixture
-def settings():
+def settings(monkeypatch):
+    monkeypatch.setattr("src.services.simulation_portfolio_service.SimulationPortfolioService._last_closed",
+                        staticmethod(lambda market: date(2026, 9, 21)))
     return SimpleNamespace(typesafe_api_key='test-secret', typesafe_base_url='https://api.typesafe.ai',
                            typesafe_model='jev-test', agent_deep_research_budget=30000)
 
@@ -91,7 +93,9 @@ def test_invalid_watch_category_fails_without_llm_fallback(workspace, settings):
 
 def test_stale_evidence_fails_before_paid_call(workspace, settings):
     task = task_for(workspace, True)
-    with patch('src.services.workspace_service._WORKERS'):
+    with patch('src.services.workspace_service._WORKERS'), patch(
+        'src.services.simulation_portfolio_service.SimulationPortfolioService._last_closed', return_value=date(2026, 9, 22)
+    ):
         run = workspace.create_run(task['id'])
     with patch('src.services.jev_decision_service.get_config', return_value=settings), \
          patch('src.services.simulation_portfolio_service.SimulationPortfolioService._last_closed', return_value=date(2026, 9, 22)), \
@@ -145,9 +149,21 @@ def test_model_selection_is_validated_before_saving_and_does_not_call_api(worksp
 def test_scheduled_jev_notification_contains_only_api_result(workspace):
     service = PortfolioResearchService(workspace)
     decision = {'symbol': 'AAPL', 'category': 'neutral', 'confidence': 0.73, 'asOf': '2026-09-21', 'model': 'jev-test'}
-    run = {'status': 'completed', 'triggerType': 'schedule', 'artifacts': [{'type': 'PortfolioDecision', 'content': decision}]}
-    with patch.object(workspace, 'get_run', return_value=run), patch('src.notification.NotificationService') as notify:
+    task = workspace.create_task({'kind': 'research', 'name': 'AAPL', 'market': 'US',
+                                  'subject': {'stock': 'AAPL'}, 'objective': 'test',
+                                  'capabilities': _empty_bindings(), 'config': {
+                                      'portfolioWatch': {'symbol': 'AAPL'}, 'decisionBackend': 'jev',
+                                      'portfolioDailyNotify': True, 'reportLanguage': 'en'}})
+    with patch('src.services.workspace_service._WORKERS'):
+        run = workspace.create_run(task['id'], 'schedule')
+    workspace._store_artifact(run['id'], 'PortfolioDecision', 'decision', decision)
+    workspace._finish_run(run['id'], 'completed', summary={})
+    with patch('src.notification.NotificationService') as notify:
         notify.return_value.send_with_results.return_value.success = True
-        assert service.notify_scheduled_brief('test-run', {'config': {'decisionBackend': 'jev', 'portfolioDailyNotify': True, 'reportLanguage': 'en'}})
+        assert service.notify_scheduled_brief(run['id'], task)
+        workspace.update_task(task['id'], {'config': {**task['config'], 'decisionBackend': 'llm'}})
+        assert not service.notify_scheduled_brief(run['id'], task)
+        assert service.dashboard()['watches'][0]['decision'] is None
+        notify.return_value.send_with_results.assert_called_once()
     sent = notify.return_value.send_with_results.call_args.args[0]
     assert 'Neutral' in sent and '73.0%' in sent and 'summary' not in sent

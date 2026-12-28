@@ -111,7 +111,13 @@ export interface PortfolioSectorConcentrationItem {
   isAlert: boolean;
 }
 
-export interface PortfolioDrawdownBlock {
+interface PortfolioRiskCoverage {
+  available?: boolean;
+  reason?: string | null;
+}
+
+export interface PortfolioDrawdownBlock extends PortfolioRiskCoverage {
+  excludedDays?: number;
   seriesPoints: number;
   maxDrawdownPct: number;
   currentDrawdownPct: number;
@@ -149,18 +155,20 @@ export interface PortfolioDecisionSignalRiskBlock {
 }
 
 export interface PortfolioRiskResponse {
+  dataQuality?: string;
+  limitations?: string[];
   asOf: string;
   accountId?: number | null;
   costMethod: PortfolioCostMethod;
   currency: string;
   thresholds: Record<string, number>;
-  concentration: {
+  concentration: PortfolioRiskCoverage & {
     totalMarketValue: number;
     topWeightPct: number;
     alert: boolean;
     topPositions: PortfolioConcentrationItem[];
   };
-  sectorConcentration: {
+  sectorConcentration: PortfolioRiskCoverage & {
     totalMarketValue: number;
     topWeightPct: number;
     alert: boolean;
@@ -169,7 +177,8 @@ export interface PortfolioRiskResponse {
     errors: string[];
   };
   drawdown: PortfolioDrawdownBlock;
-  stopLoss: {
+  stopLoss: PortfolioRiskCoverage & {
+    unverifiedCount?: number;
     nearAlert: boolean;
     triggeredCount: number;
     nearCount: number;

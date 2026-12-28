@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 
-from src.agent.codex_tool_process import MAX_TOOL_RESULT_BYTES, CodexToolProcessRunner
+from src.agent.codex_tool_process import CodexToolProcessRunner
+from src.agent.codex_tool_process import MAX_TOOL_RESULT_BYTES  # noqa: F401 - re-exported for Gate A
 from src.agent.tool_surface import ToolSurface
 from src.agent.tools.execution import ToolAccessContext, redact_diagnostic_value
 
@@ -44,6 +45,7 @@ _BASE_CONFIG_OVERRIDES = (
     "permissions.dsa_gate_a.network.enabled=false",
     "features.apps=false",
     "features.plugins=false",
+    "features.hooks=false",
 )
 _TOML_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -58,6 +60,7 @@ _APPROVAL_REQUESTS = {
 }
 _AUTH_REQUESTS = {"account/chatgptAuthTokens/refresh"}
 _RELEVANT_NOTIFICATIONS = {
+    "model/rerouted",
     "item/completed",
     "thread/tokenUsage/updated",
     "turn/completed",
@@ -118,6 +121,8 @@ class TurnResult:
     final_text: str
     usage: Optional[dict] = None
     model: str = ""
+    rerouted: bool = False
+    model_source: str = "unknown"
 
 
 def normalize_token_usage_notification(params: dict) -> Optional[dict]:
@@ -199,6 +204,7 @@ class CodexAppServerTransport:
             raise ValueError("max_tool_calls must be positive")
         self.max_tool_calls = max_tool_calls
 
+        self.version: Optional[str] = None
         self.safe_cwd: Optional[Path] = None
         self.process: Optional[subprocess.Popen] = None
         self._stdout_thread: Optional[threading.Thread] = None
@@ -215,8 +221,13 @@ class CodexAppServerTransport:
         self._completed_turns: Dict[tuple[str, str], dict] = {}
         self._completed_answer_items: Dict[tuple[str, str], list[dict]] = {}
         self._turn_usage: Dict[tuple[str, str], dict] = {}
+        self._rerouted_models: Dict[tuple[str, str], str] = {}
         self._tool_calls: list[ToolCallRecord] = []
         self._thread_tools: Dict[str, set[str]] = {}
+        self._starting_tools: Dict[str, list[dict]] = {}
+        self._active_tool_turns: Dict[str, str] = {}
+        self._seen_tool_calls: set[tuple[str, str, str]] = set()
+        self._seen_tool_requests: set[tuple[str, str, int | str]] = set()
         self._thread_metadata: Dict[str, dict] = {}
         self._stderr_parts: list[str] = []
         self._stderr_size = 0
@@ -260,9 +271,13 @@ class CodexAppServerTransport:
                 shell=False,
                 start_new_session=True,
             )
-        except Exception:
+        except Exception as error:
             shutil.rmtree(safe_path, ignore_errors=True)
             self.safe_cwd = None
+            if isinstance(error, PermissionError):
+                raise CodexAppServerError(
+                    "startup_permission_denied", "Codex App Server launch was denied"
+                ) from error
             raise
 
         self._stdout_thread = threading.Thread(
@@ -279,16 +294,31 @@ class CodexAppServerTransport:
         self._stderr_thread.start()
 
         try:
-            self.request(
+            handshake = self.request(
                 "initialize",
                 {
                     "clientInfo": {"name": "dsa-stock-analysis", "version": "phase-6"},
                     "capabilities": {"experimentalApi": True},
                 },
             )
+            version = re.search(r"/([0-9]+[.][0-9]+[.][0-9]+)\b", str(handshake.get("userAgent", "")))
+            if version:
+                self.version = "codex-cli " + version.group(1)
             self.notify("initialized", {})
-        except Exception:
+        except Exception as error:
             self.close()
+            # Drain both pipes first. PATH alias warnings can also contain EPERM
+            # on healthy installs. Only a terminal error before the first frame
+            # indicates that the CLI itself was denied during startup.
+            if (isinstance(error, CodexAppServerError) and error.code == "protocol_error"
+                    and not self._stdout_frame_count and self.process.returncode
+                    and self._stderr_parts and self._stderr_parts[-1].strip() in {
+                        "Error: Operation not permitted (os error 1)",
+                        "Error: Permission denied (os error 13)",
+                    }):
+                raise CodexAppServerError(
+                    "startup_permission_denied", "Codex App Server startup was denied"
+                ) from error
             raise
 
     def close(self) -> None:
@@ -411,6 +441,7 @@ class CodexAppServerTransport:
         tool_names: Sequence[str],
         base_instructions: str,
         developer_instructions: str,
+        model: Optional[str] = None,
     ) -> str:
         if self.safe_cwd is None:
             raise RuntimeError("transport not started")
@@ -422,6 +453,8 @@ class CodexAppServerTransport:
                 "cwd": str(self.safe_cwd),
                 "developerInstructions": developer_instructions,
                 "dynamicTools": dynamic_tool_specs(self.tool_surface, tool_names),
+                "isolatedDynamicTools": True,
+                **({"model": model} if model else {}),
                 "environments": [],
                 "ephemeral": True,
                 "permissions": PERMISSION_PROFILE,
@@ -444,8 +477,12 @@ class CodexAppServerTransport:
                 "active_permission_profile": active_profile,
                 "approval_policy": result.get("approvalPolicy"),
                 "cwd_matches": result.get("cwd") == str(self.safe_cwd),
-                "runtime_roots_match": result.get("runtimeWorkspaceRoots") == [str(self.safe_cwd)],
+                # An isolated host may drop the workspace root altogether.
+                "runtime_roots_match": result.get("runtimeWorkspaceRoots") in ([], [str(self.safe_cwd)]),
                 "sandbox": result.get("sandbox"),
+                "isolated_dynamic_tools": result.get("isolatedDynamicTools") is True,
+                "model": result.get("model"),
+                "model_provider": result.get("modelProvider"),
             }
         return thread_id
 
@@ -482,21 +519,39 @@ class CodexAppServerTransport:
         timeout: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> TurnResult:
-        result = self.request(
-            "turn/start",
-            {
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": text}],
-                "approvalPolicy": "never",
-                "environments": [],
-                "permissions": PERMISSION_PROFILE,
-            },
-            timeout=timeout,
-        )
-        turn = result.get("turn") or {}
-        turn_id = turn.get("id")
-        if not isinstance(turn_id, str) or not turn_id:
-            raise CodexAppServerError("protocol_error", "turn/start did not return a turn id")
+        # The stdout reader can receive calls before the requesting thread
+        # wakes up. Buffer under the existing call budget, never execute on
+        # the strength of a server-supplied turnId alone.
+        with self._state_lock:
+            if thread_id in self._starting_tools or thread_id in self._active_tool_turns:
+                raise CodexAppServerError("protocol_error", "Thread already has an active turn")
+            self._starting_tools[thread_id] = []
+        try:
+            result = self.request(
+                "turn/start",
+                {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": text}],
+                    "approvalPolicy": "never",
+                    "environments": [],
+                    "permissions": PERMISSION_PROFILE,
+                },
+                timeout=timeout,
+            )
+            turn = result.get("turn") or {}
+            turn_id = turn.get("id")
+            if not isinstance(turn_id, str) or not turn_id:
+                raise CodexAppServerError("protocol_error", "turn/start did not return a turn id")
+            with self._state_lock:
+                if (thread_id, turn_id) not in self._completed_turns:
+                    self._active_tool_turns[thread_id] = turn_id
+                for message in self._starting_tools.pop(thread_id):
+                    self._dispatch_tool_locked(message)
+        except BaseException:
+            with self._state_lock:
+                self._starting_tools.pop(thread_id, None)
+                self._active_tool_turns.pop(thread_id, None)
+            raise
         try:
             notification = self._wait_for_turn(
                 thread_id,
@@ -506,6 +561,10 @@ class CodexAppServerTransport:
             )
         except CodexAppServerError as exc:
             raise CodexAppServerError(exc.code, str(exc), turn_started=True) from exc
+        finally:
+            with self._state_lock:
+                if self._active_tool_turns.get(thread_id) == turn_id:
+                    del self._active_tool_turns[thread_id]
         completed_turn = notification.get("params", {}).get("turn") or {}
         status = str(completed_turn.get("status", "unknown"))
         terminal_items = completed_turn.get("items", [])
@@ -528,7 +587,13 @@ class CodexAppServerTransport:
                 code = "cancelled"
             else:
                 normalized_info = str(info or "").strip().casefold()
-                code = "login_required" if normalized_info == "unauthorized" else "unknown_backend_error"
+                code = {
+                    "unauthorized": "login_required",
+                    "usagelimitexceeded": "usage_limit",
+                    "sessionbudgetexceeded": "usage_limit",
+                    "ratelimitexceeded": "rate_limit",
+                    "modelnotfound": "model_unavailable",
+                }.get(normalized_info, "unknown_backend_error")
             message = redact_diagnostic_value(
                 error.get("message", f"Turn ended with status {status}"),
                 limit=500,
@@ -556,12 +621,19 @@ class CodexAppServerTransport:
             self._completed_turns.pop((thread_id, turn_id), None)
             self._completed_answer_items.pop((thread_id, turn_id), None)
             self._turn_usage.pop((thread_id, turn_id), None)
-        model = completed_turn.get("model") or notification.get("params", {}).get("model") or ""
+            rerouted = self._rerouted_models.pop((thread_id, turn_id), None)
+            thread_model = self._thread_metadata.get(thread_id, {}).get("model")
+        # Some servers identify the model only when starting the thread.
+        # Retain that distinction instead of presenting it as a per-turn receipt.
+        reported = completed_turn.get("model") or notification.get("params", {}).get("model")
+        model = reported or rerouted or thread_model or ""
+        source = "turn" if reported else "reroute" if rerouted else "thread" if thread_model else "unknown"
         return TurnResult(
             turn_id=turn_id,
             final_text=final_text,
             usage=usage,
             model=str(model) if model else "",
+            rerouted=rerouted is not None, model_source=source,
         )
 
     def interrupt_turn(self, thread_id: str, turn_id: str) -> None:
@@ -795,6 +867,9 @@ class CodexAppServerTransport:
                             self._completed_answer_items.setdefault(
                                 (thread_id, turn_id), []
                             ).append(item)
+                elif method == "model/rerouted" and isinstance(thread_id, str) and isinstance(turn_id, str):
+                    destination = params.get("toModel")
+                    self._rerouted_models[(thread_id, turn_id)] = destination if isinstance(destination, str) else ""
                 elif method == "thread/tokenUsage/updated" and isinstance(thread_id, str) and isinstance(turn_id, str):
                     usage = normalize_token_usage_notification(params)
                     if usage is not None:
@@ -804,6 +879,8 @@ class CodexAppServerTransport:
                     completed_turn_id = turn.get("id")
                     if isinstance(completed_turn_id, str):
                         self._completed_turns[(thread_id, completed_turn_id)] = message
+                        if self._active_tool_turns.get(thread_id) == completed_turn_id:
+                            del self._active_tool_turns[thread_id]
                 self._notification_condition.notify_all()
 
     def _handle_server_request(self, message: dict) -> None:
@@ -818,12 +895,15 @@ class CodexAppServerTransport:
                     )
                 else:
                     self._tool_call_count += 1
-                    error = None
-            if error is not None:
-                self._set_fatal(error)
-                self._terminate_process()
-                return
-            self._tool_pool.submit(self._execute_tool_request, message)
+                    params = message.get("params")
+                    thread = params.get("threadId") if isinstance(params, dict) else None
+                    if isinstance(thread, str) and thread in self._starting_tools:
+                        self._starting_tools[thread].append(message)
+                    else:
+                        self._dispatch_tool_locked(message)
+                    return
+            self._set_fatal(error)
+            self._terminate_process()
             return
         if method in _APPROVAL_REQUESTS:
             error = CodexAppServerError(
@@ -840,10 +920,43 @@ class CodexAppServerTransport:
         self._set_fatal(error)
         self._terminate_process()
 
-    def _execute_tool_request(self, message: dict) -> None:
-        params = message.get("params") or {}
+    def _dispatch_tool_locked(self, message: dict) -> None:
+        """Claim both identities in wire order, before concurrent workers run."""
+        params = message.get("params")
+        params = params if isinstance(params, dict) else {}
+        thread, turn = params.get("threadId"), params.get("turnId")
+        call, request = params.get("callId"), message.get("id")
+        valid_id = type(request) in (int, str) and request != ""
+        if valid_id and isinstance(thread, str) and isinstance(turn, str):
+            # The original worker owns the only reply for this JSON-RPC id.
+            # A second error reply could race it and mask the real result.
+            if (thread, turn, request) in self._seen_tool_requests:
+                return
+            self._seen_tool_requests.add((thread, turn, request))
+        allowed = (
+            all(isinstance(value, str) and value.strip() for value in (thread, turn, call))
+            and valid_id
+            and self._active_tool_turns.get(thread) == turn
+            and isinstance(params.get("tool"), str)
+            and params["tool"] in self._thread_tools.get(thread, set())
+            and (thread, turn, call) not in self._seen_tool_calls
+        )
+        if allowed:
+            self._seen_tool_calls.add((thread, turn, call))
+        self._tool_pool.submit(self._execute_tool_request, message, allowed)
+
+    def _execute_tool_request(self, message: dict, claimed: bool = False) -> None:
+        params = message.get("params")
+        params = params if isinstance(params, dict) else {}
         thread_id = str(params.get("threadId", ""))
         turn_id = str(params.get("turnId", ""))
+        with self._state_lock:
+            allowed = (claimed and self._active_tool_turns.get(thread_id) == turn_id
+                       and not self._closed and not self._fatal_error
+                       and not (self.cancel_event and self.cancel_event.is_set()))
+        if not allowed:
+            self._send_tool_result(message, {"ok": False, "result_text": '{"error":"tool_not_allowed"}'})
+            return
         tool_name = str(params.get("tool", ""))
         arguments = params.get("arguments")
         started_at = time.monotonic()
@@ -858,12 +971,7 @@ class CodexAppServerTransport:
         )
         if self.tool_event_callback is not None:
             self.tool_event_callback("start", started_record)
-        with self._state_lock:
-            allowed = tool_name in self._thread_tools.get(thread_id, set())
-        if allowed:
-            result = self._tool_runner.execute(tool_name, arguments, self.tool_context)
-        else:
-            result = {"ok": False, "result_text": json.dumps({"error": "tool_not_allowed"})}
+        result = self._tool_runner.execute(tool_name, arguments, self.tool_context)
         finished_at = time.monotonic()
         record = ToolCallRecord(
             thread_id=thread_id,
@@ -878,6 +986,9 @@ class CodexAppServerTransport:
             self._tool_calls.append(record)
         if self.tool_event_callback is not None:
             self.tool_event_callback("done", record)
+        self._send_tool_result(message, result)
+
+    def _send_tool_result(self, message: dict, result: dict) -> None:
         error_code = (result.get("error") or {}).get("code")
         if error_code in {
             "output_too_large",
@@ -1061,7 +1172,7 @@ def resolve_command(executable: str = "codex") -> list[str]:
     resolved = shutil.which(executable)
     if resolved is None:
         raise CodexAppServerError("command_not_found", "Codex executable was not found")
-    command = [resolved, "app-server", "--stdio"]
+    command = [resolved, "app-server", "--stdio", "--forced-login-method", "chatgpt"]
     for override in _BASE_CONFIG_OVERRIDES:
         command.extend(["-c", override])
     return command

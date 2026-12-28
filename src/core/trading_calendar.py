@@ -486,6 +486,31 @@ def infer_market_phase(
         return MarketPhase.UNKNOWN
 
 
+def closed_alert_sessions(
+    market: Optional[str], start: date, current_time: Optional[datetime] = None,
+) -> Optional[List[date]]:
+    """Return the completed sessions in a daily signal window, or None if unverifiable.
+
+    Unlike checkpoint dates, an alert must not use the natural date as a
+    fallback. Exchange close includes half-days, breaks and DST changes.
+    """
+    now = get_market_now(market, current_time)
+    if market == "crypto":
+        return [start + timedelta(days=i) for i in range((now.date() - start).days)]
+    phase = infer_market_phase(market, now)
+    last = resolve_historical_daily_bar_date(market, now.date(), phase.value)
+    if last is None:
+        return None
+    if start > last:
+        return []
+    try:
+        calendar = get_exchange_calendar(MARKET_EXCHANGE[market])
+        return [d.date() for d in calendar.sessions_in_range(start, last)]
+    except Exception as exc:
+        logger.warning("Cannot verify completed alert sessions for %s: %s", market, exc)
+        return None
+
+
 def _add_warning_code(warnings: List[str], code: str) -> None:
     if code not in warnings:
         warnings.append(code)

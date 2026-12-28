@@ -10,6 +10,7 @@ from src.notification import NotificationChannel, NotificationService, Notificat
 from src.services.alert_service import AlertService, AlertServiceError
 from src.services.alert_worker import AlertWorker
 from src.services.portfolio_research_service import PortfolioResearchService
+from tests.alert_clock import market_clock
 from tests.test_workspace_service import workspace  # noqa: F401
 from tests.test_portfolio_research import holding
 
@@ -46,7 +47,8 @@ def test_bound_holding_worker_report_channels_cooldown_and_closed_position(works
     worker = AlertWorker(service=service, notifier=notifier,
                          config_provider=lambda: SimpleNamespace(agent_event_monitor_enabled=True, agent_event_alert_rules_json=""))
     quote = SimpleNamespace(price=85, provider_timestamp="2026-09-08T10:00:00", is_stale=False)
-    with patch("src.agent.events.EventMonitor._get_realtime_quote", AsyncMock(return_value=quote)), \
+    with market_clock("2026-09-08T10:00:00+08:00"), \
+         patch("src.agent.events.EventMonitor._get_realtime_quote", AsyncMock(return_value=quote)), \
          patch.object(worker, "_attach_decision_signal_summary_safely"), \
          patch.object(worker, "_build_analysis_visibility", return_value={}):
         assert worker.run_once()["triggered"] == 1

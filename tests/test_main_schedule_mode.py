@@ -326,6 +326,31 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
         self.assertIn("lifespan bootstrap failed", str(caught.exception))
 
+    def test_start_api_server_distinguishes_reported_lifespan_failure_from_early_return(self) -> None:
+        from uvicorn.main import STARTUP_FAILURE
+
+        config = self._make_config(log_level="INFO")
+
+        class ReturningServer:
+            def __init__(self, config):
+                self.started = False
+                self.lifespan = SimpleNamespace(startup_failed=startup_failed)
+
+            def run(self):
+                return
+
+        with patch("uvicorn.Server", ReturningServer), patch.dict("sys.modules", _api_app_stub_modules()):
+            startup_failed = True
+            with self.assertRaisesRegex(RuntimeError, "failed to start") as caught:
+                main.start_api_server("127.0.0.1", 0, config, _startup_timeout_seconds=2)
+            self.assertIsInstance(caught.exception.__cause__, SystemExit)
+            self.assertEqual(caught.exception.__cause__.code, STARTUP_FAILURE)
+
+            startup_failed = False
+            with self.assertRaisesRegex(RuntimeError, "应用就绪前退出") as caught:
+                main.start_api_server("127.0.0.1", 0, config, _startup_timeout_seconds=2)
+            self.assertIsNone(caught.exception.__cause__)
+
     def test_start_api_server_compatible_with_uvicorn_install_signal_handlers_method(self) -> None:
         config = self._make_config(log_level="INFO")
 
@@ -2272,6 +2297,54 @@ class MainApiReadinessIntegrationTestCase(unittest.TestCase):
     def _assert_port_released(self, port):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", port))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX TIME_WAIT semantics")
+    def test_desktop_restarts_on_loopback_with_closed_connection_in_time_wait(self):
+        from urllib.request import urlopen
+
+        # Close from the server side so its listening port remains in TIME_WAIT.
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            address = listener.getsockname()
+            listener.listen(1)
+            with socket.create_connection(address, timeout=2) as client:
+                connection, _ = listener.accept()
+                connection.close()
+                self.assertEqual(client.recv(1), b"")
+
+        @asynccontextmanager
+        async def lifespan(app):
+            yield
+
+        with patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}):
+            self._start(lifespan, address[1])
+            with urlopen(f"http://127.0.0.1:{address[1]}/", timeout=2) as response:
+                self.assertEqual(json.load(response), {"ready": True})
+
+    def test_desktop_does_not_adopt_running_listener(self):
+        with socket.socket() as listener, patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}):
+            if os.name == "posix":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            with self.assertRaisesRegex(RuntimeError, "port is not available"):
+                self._start(None, listener.getsockname()[1])
+            self.assertEqual(self.servers, [])
+
+    def test_desktop_probe_preserves_bind_denial_and_scope(self):
+        for desktop, host in (("true", "127.0.0.1"), ("false", "127.0.0.1"), ("true", "0.0.0.0")):
+            with self.subTest(desktop=desktop, host=host), patch.dict(os.environ, {"DSA_DESKTOP_MODE": desktop}), \
+                    patch("socket.socket") as factory:
+                denied = PermissionError("denied")
+                probe = factory.return_value
+                probe.bind.side_effect = denied
+                with self.assertRaisesRegex(RuntimeError, "port is not available") as error:
+                    main.start_api_server(host, 8000, SimpleNamespace(log_level="error"))
+                self.assertIs(error.exception.__cause__, denied)
+                probe.close.assert_called_once_with()
+                if desktop != "true" or host != "127.0.0.1" or os.name != "posix":
+                    probe.setsockopt.assert_not_called()
 
     def test_real_uvicorn_cold_lifespan_can_exceed_old_three_second_budget(self):
         from urllib.request import urlopen

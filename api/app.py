@@ -251,6 +251,15 @@ def _load_runtime_scheduler_args() -> dict:
 
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
+    """Only the owning local process may reconcile interrupted tasks or poll alerts."""
+    from src.services.local_runtime import local_runtime_owner
+    with local_runtime_owner():
+        async with _service_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _service_lifespan(app: FastAPI):
     """Initialize and release shared services for the app lifecycle."""
     runtime_owns_schedule = os.getenv(CLI_SCHEDULER_OWNER_ENV, "").strip().lower() not in {
         "1",
@@ -491,6 +500,13 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
             """根路由 - 前端未构建时返回引导页面"""
             return HTMLResponse(content=_FRONTEND_NOT_BUILT_HTML)
     
+    # Correlate the desktop's health probe to this specific child process.
+    # This public launch ID is not an authorization token or a request echo.
+    desktop_health_id = os.environ.get("DSA_DESKTOP_HEALTH_ID", "")
+    if (os.environ.get("DSA_DESKTOP_MODE", "").lower() != "true"
+            or not re.fullmatch(r"[0-9a-f]{32}", desktop_health_id)):
+        desktop_health_id = ""
+
     @app.get(
         "/health",
         response_model=HealthResponse,
@@ -505,8 +521,11 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         summary="健康检查",
         description="用于负载均衡器或监控系统检查服务状态"
     )
-    async def health_check() -> HealthResponse:
+    async def health_check(request: Request, response: Response) -> HealthResponse:
         """健康检查接口"""
+        if desktop_health_id and request.url.path == "/api/health":
+            response.headers["X-DSA-Desktop-Health"] = desktop_health_id
+            response.headers["Cache-Control"] = "no-store"
         return HealthResponse(
             status="ok",
             timestamp=datetime.now().isoformat()

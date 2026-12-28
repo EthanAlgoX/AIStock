@@ -8,9 +8,10 @@ import json
 import logging
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from src.core import trading_calendar
 from src.agent.events import (
     EventMonitor,
     PriceAlert,
@@ -26,6 +27,7 @@ from src.services.alert_indicators import (
     compute_requested_days,
     evaluate_indicator_alert,
     normalize_indicator_parameters,
+    normalize_ohlcv,
     threshold_for_indicator,
 )
 from src.services.portfolio_alerts import (
@@ -214,13 +216,10 @@ class AlertService:
             policy = (rule.metadata or {}).get("notification_policy") or {}
             context = None
             if policy.get("holding_account_id"):
-                from src.services.portfolio_research_service import matching_context
-                from src.services.portfolio_service import PortfolioService
-                from src.repositories.portfolio_repo import PortfolioRepository
+                from src.services.alert_observation import holding_context
 
                 context = await asyncio.to_thread(
-                    matching_context, PortfolioService(PortfolioRepository(self.db)),
-                    rule.stock_code, policy["holding_account_id"],
+                    holding_context, self.db, rule.stock_code, policy["holding_account_id"],
                 )
                 if not context:
                     return self._not_triggered(rule, None, "Holding closed or unavailable; alert skipped", record_status="skipped")
@@ -346,24 +345,14 @@ class AlertService:
                 data_source="realtime_quote",
             )
 
-        if self._read_quote_field(quote, "is_stale") is True:
+        stamp, problem = self._check_quote_time(rule.stock_code, quote)
+        if problem:
             return self._not_triggered(
-                rule, None, "Quote is stale; price alert skipped", record_status="skipped",
-                threshold=threshold, data_source="realtime_quote",
-                data_timestamp=self._extract_quote_datetime(quote),
+                rule, None, problem, record_status="skipped", threshold=threshold,
+                data_source="realtime_quote", data_timestamp=stamp,
             )
-
-        try:
-            current_price = float(getattr(quote, "price", 0) or 0)
-        except (TypeError, ValueError) as exc:
-            return self._evaluation_error(
-                rule,
-                exc,
-                threshold=threshold,
-                data_source="realtime_quote",
-                data_timestamp=self._extract_quote_datetime(quote),
-            )
-        if not math.isfinite(current_price) or current_price <= 0:
+        current_price = _read_quote_float(quote, "price")
+        if current_price is None or not math.isfinite(current_price) or current_price <= 0:
             return self._not_triggered(
                 rule,
                 None,
@@ -371,9 +360,16 @@ class AlertService:
                 record_status="skipped",
                 threshold=threshold,
                 data_source="realtime_quote",
-                data_timestamp=self._extract_quote_datetime(quote),
+                data_timestamp=stamp,
             )
 
+        if (rule.metadata or {}).get("trigger_mode") == "cross":
+            # A dry run cannot establish or advance the live observation.
+            # The worker supplies its earlier, version-matched observation.
+            return self._not_triggered(
+                rule, current_price, "Price observed; crossing requires a previous valid quote",
+                threshold=threshold, data_source="realtime_quote", data_timestamp=stamp,
+            )
         triggered = (
             (rule.direction == "above" and current_price >= rule.price)
             or (rule.direction == "below" and current_price <= rule.price)
@@ -385,7 +381,7 @@ class AlertService:
                 f"{rule.stock_code} price {rule.direction} {rule.price}: current = {current_price}",
                 threshold=threshold,
                 data_source="realtime_quote",
-                data_timestamp=self._extract_quote_datetime(quote),
+                data_timestamp=stamp,
             )
         return self._not_triggered(
             rule,
@@ -393,8 +389,33 @@ class AlertService:
             f"{rule.stock_code} price {current_price} did not cross {rule.direction} {rule.price}",
             threshold=threshold,
             data_source="realtime_quote",
-            data_timestamp=self._extract_quote_datetime(quote),
+            data_timestamp=stamp,
         )
+
+    @staticmethod
+    def evaluate_price_transition(
+        result: Dict[str, Any], rule: PriceAlert, previous_price: Optional[float],
+    ) -> Dict[str, Any]:
+        """Fire on entry into the inclusive threshold, never on first observation."""
+        if (rule.metadata or {}).get("trigger_mode") != "cross" or result.get("record_status") is not None:
+            return result
+        current = result.get("observed_value")
+        if current is None or previous_price is None or not math.isfinite(previous_price) or previous_price <= 0:
+            return result
+        crossed = (
+            (rule.direction == "above" and previous_price < rule.price <= current)
+            or (rule.direction == "below" and previous_price > rule.price >= current)
+        )
+        verb = "crossed" if crossed else "did not cross"
+        message = f"{rule.stock_code} price {previous_price} → {current} {verb} {rule.direction} {rule.price}"
+        return {
+            **result,
+            "triggered": crossed,
+            "status": "triggered" if crossed else "not_triggered",
+            "record_status": "triggered" if crossed else None,
+            "message": message,
+            "reason": message,
+        }
 
     async def _evaluate_price_change(self, rule: PriceChangeAlert, monitor: EventMonitor) -> Dict[str, Any]:
         threshold = abs(float(rule.change_pct))
@@ -417,6 +438,12 @@ class AlertService:
                 data_source="realtime_quote",
             )
 
+        stamp, problem = self._check_quote_time(rule.stock_code, quote)
+        if problem:
+            return self._not_triggered(
+                rule, None, problem, record_status="skipped", threshold=threshold,
+                data_source="realtime_quote", data_timestamp=stamp,
+            )
         current_change_pct = _read_quote_float(
             quote,
             "change_pct",
@@ -424,7 +451,7 @@ class AlertService:
             "pct_chg",
             "change_rate",
         )
-        if current_change_pct is None:
+        if current_change_pct is None or not math.isfinite(current_change_pct):
             return self._not_triggered(
                 rule,
                 None,
@@ -432,7 +459,7 @@ class AlertService:
                 record_status="skipped",
                 threshold=threshold,
                 data_source="realtime_quote",
-                data_timestamp=self._extract_quote_datetime(quote),
+                data_timestamp=stamp,
             )
 
         direction = rule.direction.lower()
@@ -447,7 +474,7 @@ class AlertService:
                 f"{rule.stock_code} change {direction} {threshold:.2f}%: current = {current_change_pct:+.2f}%",
                 threshold=threshold,
                 data_source="realtime_quote",
-                data_timestamp=self._extract_quote_datetime(quote),
+                data_timestamp=stamp,
             )
         return self._not_triggered(
             rule,
@@ -455,7 +482,7 @@ class AlertService:
             f"{rule.stock_code} change {current_change_pct:+.2f}% did not cross {direction} {threshold:.2f}%",
             threshold=threshold,
             data_source="realtime_quote",
-            data_timestamp=self._extract_quote_datetime(quote),
+            data_timestamp=stamp,
         )
 
     async def _evaluate_volume(self, rule: VolumeAlert) -> Dict[str, Any]:
@@ -494,26 +521,19 @@ class AlertService:
                 record_status="degraded",
                 data_source="daily_data",
             )
-        if "volume" not in df:
-            return self._not_triggered(
-                rule,
-                None,
-                "daily data missing volume column",
-                record_status="degraded",
-                data_source="daily_data",
-                data_timestamp=self._extract_daily_timestamp(df),
-            )
-
         try:
-            avg_vol = float(df["volume"].mean())
-            latest_vol = float(df["volume"].iloc[-1])
-        except (TypeError, ValueError, IndexError) as exc:
-            return self._evaluation_error(
-                rule,
-                exc,
-                data_source="daily_data",
-                data_timestamp=self._extract_daily_timestamp(df),
+            df = normalize_ohlcv(df, required_columns=("volume",), stock_code=rule.stock_code)
+        except ValueError as exc:
+            return self._not_triggered(
+                rule, None, str(exc), record_status="degraded", data_source="daily_data",
             )
+        if len(df) < 2:
+            return self._not_triggered(
+                rule, None, "Insufficient closed daily volume bars", record_status="degraded",
+                data_source="daily_data", data_timestamp=self._extract_daily_timestamp(df),
+            )
+        avg_vol = float(df["volume"].mean())
+        latest_vol = float(df["volume"].iloc[-1])
         if avg_vol <= 0:
             return self._not_triggered(
                 rule,
@@ -742,23 +762,48 @@ class AlertService:
         return None
 
     @classmethod
-    def _extract_quote_datetime(cls, quote: Any) -> Optional[datetime]:
-        for field_name in (
-            "provider_timestamp",
-            "data_timestamp",
-            "timestamp",
-            "quote_time",
-            "trade_time",
-            "update_time",
-            "updated_at",
-            "datetime",
-            "date",
-        ):
-            raw_value = cls._read_quote_field(quote, field_name)
-            parsed = cls._coerce_datetime(raw_value)
-            if parsed is not None:
-                return parsed
-        return None
+    def _check_quote_time(cls, stock_code: str, quote: Any):
+        """Use provider time only. Persist naive exchange-local times consistently."""
+        market = trading_calendar.get_market_for_stock(stock_code)
+        if market not in trading_calendar.MARKET_TIMEZONE:
+            return None, "Unknown quote market; alert skipped"
+        now = trading_calendar.get_market_now(market)
+        observed = None
+        for field in ("provider_timestamp", "source_timestamp", "data_timestamp", "timestamp",
+                      "quote_time", "trade_time", "datetime", "date"):
+            raw = cls._read_quote_field(quote, field)
+            if raw is None or raw == "":
+                continue
+            # Do not accept a day label, fetch timestamp, or ambiguous Unix
+            # integer as evidence of an intraday observation.
+            if isinstance(raw, datetime):
+                observed = raw
+            elif isinstance(raw, str) and re.search(r"[T ]\d{2}:\d{2}", raw):
+                try:
+                    observed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    pass
+            if observed is None or observed != observed:
+                return cls._coerce_datetime(raw), "Missing or invalid quote source time; alert skipped"
+            break
+        if observed is None:
+            return None, "Missing quote source time; alert skipped"
+        observed = trading_calendar.get_market_now(market, observed)
+        stamp = observed.replace(tzinfo=None)
+        age = (now.astimezone(timezone.utc) - observed.astimezone(timezone.utc)).total_seconds()
+        if age < 0:
+            return stamp, "Quote source time is in the future; alert skipped"
+        if age > 600 or cls._read_quote_field(quote, "is_stale"):
+            return stamp, "Quote is stale; alert skipped"
+        quality = cls._read_quote_field(quote, "data_quality")
+        if quality and str(quality).lower() != "ok":
+            return stamp, "Quote quality is insufficient; alert skipped"
+        active = {trading_calendar.MarketPhase.INTRADAY, trading_calendar.MarketPhase.CLOSING_AUCTION}
+        for instant in (now, observed):
+            phase = trading_calendar.infer_market_phase(market, instant)
+            if phase not in active:
+                return stamp, f"Quote outside confirmed market hours ({phase.value}); alert skipped"
+        return stamp, None
 
     @staticmethod
     def _read_quote_field(quote: Any, field_name: str) -> Any:
@@ -1010,7 +1055,13 @@ class AlertService:
             direction = str(parameters.get("direction") or "above").strip().lower()
             if direction not in {"above", "below"}:
                 raise AlertServiceError(f"invalid direction: {direction}")
-            return {"direction": direction, "price": self._positive_float(parameters.get("price"), "price")}
+            mode = str(parameters.get("trigger_mode", "level")).strip().lower()
+            if mode not in {"level", "cross"}:
+                raise AlertServiceError("trigger_mode must be level or cross")
+            normalized = {"direction": direction, "price": self._positive_float(parameters.get("price"), "price")}
+            if mode == "cross":
+                normalized["trigger_mode"] = mode
+            return normalized
 
         if alert_type == "price_change_percent":
             direction = str(parameters.get("direction") or "up").strip().lower()
@@ -1168,6 +1219,7 @@ class AlertService:
             "notification_policy": data.get("notification_policy"),
         }
         if data["alert_type"] == "price_cross":
+            metadata["trigger_mode"] = parameters.get("trigger_mode", "level")
             return PriceAlert(
                 stock_code=data["target"],
                 direction=str(parameters["direction"]),

@@ -418,6 +418,35 @@ class TestFeishuSender(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 2)
 
     @mock.patch("src.notification_sender.feishu_sender.requests.post")
+    def test_no_second_post_without_a_definite_card_rejection(self, mock_post):
+        cfg = _config(feishu_webhook_url="https://feishu.example/private-hook")
+        invalid = _response(200)
+        invalid.json.side_effect = ValueError("private response")
+        invalid.text = "private response"
+        for first in (
+            requests.Timeout("private-hook"), requests.ConnectionError("private-hook"), invalid,
+            _response(200, {}), _response(200, {"code": False}), _response(200, {"code": "0"}),
+            _response(200, {"code": 1, "StatusCode": 0}),
+            _response(302), _response(307), _response(308), _response(503),
+        ):
+            with self.subTest(first=first), self.assertLogs("src.notification_sender.feishu_sender") as messages:
+                mock_post.reset_mock()
+                mock_post.side_effect = [first, _response(200, {"code": 0})]
+                self.assertIs(FeishuSender(cfg).send_to_feishu("hello"), False)
+                mock_post.assert_called_once()
+                self.assertIs(mock_post.call_args.kwargs["allow_redirects"], False)
+                self.assertEqual(mock_post.call_args.kwargs["json"]["msg_type"], "interactive")
+            self.assertNotIn("private", str(messages.output))
+
+    @mock.patch("src.notification_sender.feishu_sender.requests.post")
+    def test_explicit_card_rejection_allows_one_text_attempt(self, mock_post):
+        mock_post.side_effect = [_response(200, {"code": 19024}), _response(200, {"StatusCode": 0})]
+        sender = FeishuSender(_config(feishu_webhook_url="https://feishu.example/hook"))
+        self.assertIs(sender.send_to_feishu("hello"), True)
+        self.assertEqual([c.kwargs["json"]["msg_type"] for c in mock_post.call_args_list], ["interactive", "text"])
+        self.assertTrue(all(c.kwargs["allow_redirects"] is False for c in mock_post.call_args_list))
+
+    @mock.patch("src.notification_sender.feishu_sender.requests.post")
     def test_send_with_keyword_that_leaves_too_little_chunk_budget_returns_false(self, mock_post):
         cfg = _config(
             feishu_webhook_url="https://feishu.example/hook",
@@ -1341,6 +1370,23 @@ class TestCustomWebhookSender(unittest.TestCase):
         sender = CustomWebhookSender(cfg)
         result = sender.send_to_custom("hello")
         self.assertFalse(result)
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_custom_requests_never_follow_redirects_or_resend_redirected_templates(self, mock_post):
+        mock_post.return_value = _response(307)
+        cfg = _config(custom_webhook_urls=["https://dingtalk.example/notify"],
+                      custom_webhook_body_template='{"body":$content_json}')
+        sender = CustomWebhookSender(cfg)
+        self.assertIs(sender.send_to_custom("hello"), False)
+        mock_post.assert_called_once()
+        result, = sender.test_custom_webhooks("test")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["http_status"], 307)
+        self.assertFalse(result["retryable"])
+        image = CustomWebhookSender(_config(custom_webhook_urls=["https://discord.com/api/webhooks/example"]))
+        self.assertIs(image._send_custom_webhook_image(b"fake image"), False)
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertTrue(all(c.kwargs["allow_redirects"] is False for c in mock_post.call_args_list))
 
     @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
     def test_send_success_payload_has_text_and_content(self, mock_post):

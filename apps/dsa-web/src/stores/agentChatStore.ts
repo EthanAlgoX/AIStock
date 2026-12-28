@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { agentApi, isAbortError } from '../api/agent';
-import type { ChatSessionItem, ChatStreamRequest } from '../api/agent';
+import type { ChatSessionItem, ChatSessionMessage, ChatStreamRequest } from '../api/agent';
 import {
   createParsedApiError,
   getParsedApiError,
@@ -14,6 +14,14 @@ const STORAGE_KEY_SESSION = 'dsa_chat_session_id';
 const PRIMARY_AGENT_ROUTE = '/overview';
 
 export interface ProgressStep {
+  automatic_reviews?: ChatSessionMessage['automatic_reviews'];
+  review_check_failed?: boolean;
+  assistant_message_id?: string;
+  requested_model?: string;
+  model_source?: 'thread' | 'turn' | 'reroute' | 'unknown';
+  model?: string;
+  route?: string;
+  isolation_verified?: boolean;
   type: string;
   step?: number;
   stage?: string;
@@ -37,6 +45,8 @@ export interface ProgressStep {
 }
 
 export interface Message {
+  automaticReviews?: ChatSessionMessage['automatic_reviews'];
+  reviewCheckFailed?: boolean;
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -45,7 +55,23 @@ export interface Message {
   skillNames?: string[];
   skillName?: string;
   thinkingSteps?: ProgressStep[];
+  requestedModel?: string;
+  modelSource?: ProgressStep['model_source'];
+  model?: string;
+  route?: string;
+  isolationVerified?: boolean;
   backend?: string;
+}
+
+function restoreMessage({ id, role, content, receipt, automatic_reviews }: ChatSessionMessage): Message {
+  const message = { id, role, content };
+  if (role !== 'assistant' || !receipt) return message;
+  return {
+    ...message, backend: receipt.backend, requestedModel: receipt.requested_model ?? undefined,
+    model: receipt.model, modelSource: receipt.model_source, route: receipt.route,
+    isolationVerified: receipt.isolation_verified,
+    automaticReviews: automatic_reviews,
+  };
 }
 
 export interface StreamMeta {
@@ -240,11 +266,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           if (!ownsRead()) return;
           if (detail.messages.length > 0) {
             set({
-              messages: detail.messages.map((m) => ({
-                id: m.id,
-                role: m.role,
-                content: m.content,
-              })),
+              messages: detail.messages.map(restoreMessage),
               ...(selectionRevision === skillSelectionRevision
                 ? { selectedSkillIds: detail.session_state.selected_skill_ids } : {}),
             });
@@ -271,7 +293,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     try {
       const detail = await agentApi.getChatSessionMessages(sessionId);
       if (!ownsRead()) return;
-      set({ messages: detail.messages.map((m) => ({ id: m.id, role: m.role, content: m.content })) });
+      set({ messages: detail.messages.map(restoreMessage) });
       localStorage.setItem(STORAGE_KEY_SESSION, sessionId);
       await get().loadSessions();
     } catch (error) {
@@ -310,11 +332,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
         return;
       }
       set({
-        messages: detail.messages.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-        })),
+        messages: detail.messages.map(restoreMessage),
         ...(selectionRevision === skillSelectionRevision
           ? { selectedSkillIds: detail.session_state.selected_skill_ids } : {}),
       });
@@ -404,16 +422,27 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       chatError: null,
     });
 
+    // A preflight has no SSE connection yet. Signal the registered request too
+    // in case the server sees the HTTP disconnect late. A 404 is possible if
+    // the disconnect already cleaned it up or the request never arrived.
+    const cancelPreflight = () => {
+      void agentApi.cancelChatStream(requestId).catch(() => {});
+    };
+    if (payload.automatic_review?.claude_code) {
+      ac.signal.addEventListener('abort', cancelPreflight, { once: true });
+    }
     try {
       const response = await agentApi.chatStream(
         { ...payload, session_id: streamSessionId, request_id: requestId },
         { signal: ac.signal },
       );
+      ac.signal.removeEventListener('abort', cancelPreflight);
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
       let buf = '';
       let finalContent: string | null = null;
       let finalBackend: string | undefined;
+      let receipt: Partial<Message> = {};
       let receivedDoneEvent = false;
       let acceptedEvent: StreamAcceptedEvent | null = null;
       const currentProgressSteps: ProgressStep[] = [];
@@ -480,6 +509,14 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
               streamFailureFallback(doneEvent, '大模型调用出错，请检查 API Key 配置'),
             );
           }
+          if (finalBackend === 'codex_app_server') {
+            receipt = {
+              requestedModel: event.requested_model, model: event.model, modelSource: event.model_source,
+              route: event.route, isolationVerified: event.isolation_verified,
+              automaticReviews: event.automatic_reviews, reviewCheckFailed: event.review_check_failed,
+            };
+          }
+          if (event.assistant_message_id) receipt.id = event.assistant_message_id;
           finalContent = doneEvent.content ?? '';
           return;
         }
@@ -555,6 +592,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
               skillName,
               thinkingSteps: [...currentProgressSteps],
               backend: finalBackend,
+              ...receipt,
             },
           ],
         }));
@@ -574,6 +612,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
         }
       }
     } finally {
+      ac.signal.removeEventListener('abort', cancelPreflight);
       if (ownsStream()) {
         set({
           loading: false,

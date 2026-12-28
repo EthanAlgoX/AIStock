@@ -26,6 +26,7 @@ import { getLoginRedirect } from './utils/loginRedirect';
 import { CapabilityCenterNav } from './components/capability/CapabilityCenterNav';
 import "./App.css";
 
+const DeviceInboxPage = lazy(() => import("./pages/DeviceInboxPage"));
 const SettingsPage = lazy(() => import("./pages/PlatformSettingsPage"));
 const MemberSettingsPage = lazy(() => import('./pages/MemberSettingsPage'));
 const HomePage = lazy(() => import("./pages/HomePage"));
@@ -95,6 +96,10 @@ const AppContent: React.FC = () => {
 
   if (location.pathname === '/') {
     return <StandaloneRouteBoundary><HomePage /></StandaloneRouteBoundary>;
+  }
+
+  if (location.pathname === '/device') {
+    return <StandaloneRouteBoundary><DeviceInboxPage /></StandaloneRouteBoundary>;
   }
 
   if (location.pathname === '/try') {

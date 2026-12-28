@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, CircleAlert, CircleDashed, RefreshCw } from 'lucide-react';
+import { agentApi, type AgentStatusResponse } from '../../api/agent';
 import { systemConfigApi } from '../../api/systemConfig';
 import { getParsedApiError, type ParsedApiError } from '../../api/error';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -59,8 +60,8 @@ export function AgentBackendStatusPanel({
   onUseSingleAgent,
   onEnableAgentMode,
 }: AgentBackendStatusPanelProps) {
-  const { t } = useUiLanguage();
-  const [statusResponse, setStatusResponse] = useState<AgentBackendStatusResponse | null>(null);
+  const { t, localize: l } = useUiLanguage();
+  const [statusResponse, setStatusResponse] = useState<AgentStatusResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<ParsedApiError | null>(null);
   const refreshRequestIdRef = useRef(0);
@@ -74,12 +75,13 @@ export function AgentBackendStatusPanel({
   const requiresSingleAgent = isCodex || isExternalRuntime;
   const hasArchitectureConflict = requiresSingleAgent && agentArch !== 'single';
 
-  const refresh = useCallback(async () => {
+  const liveCheck = isCodex && !hasDraft;
+  const refresh = useCallback(async (force = false) => {
     const requestId = refreshRequestIdRef.current + 1;
     refreshRequestIdRef.current = requestId;
     setError(null);
+    setStatusResponse(null);
     if (hasArchitectureConflict) {
-      setStatusResponse(null);
       setIsLoading(false);
       return;
     }
@@ -87,7 +89,7 @@ export function AgentBackendStatusPanel({
     try {
       const next = hasDraft
         ? await systemConfigApi.previewAgentBackendStatus({ items: requestItems, maskToken })
-        : await systemConfigApi.getAgentBackendStatus();
+        : liveCheck ? await agentApi.getStatus(force) : await systemConfigApi.getAgentBackendStatus();
       if (refreshRequestIdRef.current === requestId) {
         setStatusResponse(next);
       }
@@ -101,13 +103,30 @@ export function AgentBackendStatusPanel({
         setIsLoading(false);
       }
     }
-  }, [hasArchitectureConflict, hasDraft, maskToken, requestItems]);
+  }, [hasArchitectureConflict, hasDraft, liveCheck, maskToken, requestItems]);
 
   useEffect(() => {
     void refresh();
+    return () => { refreshRequestIdRef.current++; };
   }, [refresh]);
 
   const status = statusResponse;
+  const verified = status?.available && status.backend === 'codex_app_server'
+    && status.route === 'chatgpt_subscription' && status.accountType === 'chatgpt' && status.isolationVerified;
+  const previewOnly = isCodex && hasDraft && status?.available;
+  const canTry = isCodex ? liveCheck && Boolean(verified) : Boolean(status?.available);
+  const codexResult = !status || !isCodex ? null
+    : hasDraft && status.available
+      ? l('本机已安装兼容的 Codex。保存后检查登录、订阅通道和只读隔离。', 'Compatible installation found. Save to check sign-in, subscription routing and read-only isolation.')
+      : verified
+        ? l(`已确认 ChatGPT 订阅通道与只读隔离，可选模型 ${status.modelCount ?? 0} 个。`, `ChatGPT subscription and read-only isolation verified. ${status.modelCount ?? 0} models available.`)
+        : status.errorCode === 'login_required'
+          ? l('请在运行 AIStock 的电脑上使用 ChatGPT 账号登录 Codex，然后刷新状态。', 'Sign in to Codex with ChatGPT on this computer, then refresh.')
+          : status.errorCode === 'subscription_required'
+            ? l('无法确认订阅通道。请检查登录方式和模型提供商。', 'Subscription unverified. Check the login method and provider.')
+            : liveCheck && (status.backend !== 'codex_app_server' || status.available)
+              ? l('当前连接与已保存的配置不一致，请刷新后确认。', 'Connection differs from saved settings. Refresh to verify.')
+              : null;
 
   return (
     <div data-testid="agent-backend-status-panel" className="space-y-3 rounded-xl border settings-border bg-card/70 p-4">
@@ -126,7 +145,7 @@ export function AgentBackendStatusPanel({
             disabled={disabled || isLoading || hasArchitectureConflict}
             isLoading={isLoading}
             loadingText={t('settings.agentBackendRefreshing')}
-            onClick={() => void refresh()}
+            onClick={() => void refresh(true)}
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
             {t('settings.agentBackendRefresh')}
@@ -155,7 +174,7 @@ export function AgentBackendStatusPanel({
       {isCodex ? (
         <SettingsAlert
           title={t('settings.agentBackendCodexNoticeTitle')}
-          message={t('settings.agentBackendCodexNotice')}
+          message={l('使用主机上的 Codex 和 ChatGPT 订阅。仅在确认订阅和工具隔离后才允许推理，失败时不自动换用 API。其他模型通道的配置保持不变。', 'Uses Codex on this host. Inference requires verified subscription routing and tool isolation. No automatic API fallback. Other model channel settings are unchanged.')}
           variant="warning"
         />
       ) : null}
@@ -170,20 +189,20 @@ export function AgentBackendStatusPanel({
       {status ? (
         <div className="rounded-xl border settings-border bg-background/35 px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusIcon status={status} />
+            <StatusIcon status={{ ...status, available: canTry }} />
             <span className="text-sm font-semibold text-foreground">
               {backendLabel(status.backend, t)}
             </span>
-            <Badge variant={status.available ? 'success' : 'warning'} size="sm">
-              {status.available
-                ? t('settings.agentBackendCanTry')
-                : t('settings.agentBackendNeedsAction')}
+            <Badge variant={previewOnly ? 'info' : canTry ? 'success' : 'warning'} size="sm">
+              {previewOnly
+                ? l('待保存验证', 'Save to verify')
+                : canTry ? t('settings.agentBackendCanTry') : t('settings.agentBackendNeedsAction')}
             </Badge>
             {status.experimental ? (
               <Badge variant="warning" size="sm">{t('settings.agentBackendExperimental')}</Badge>
             ) : null}
           </div>
-          <p className="mt-2 text-xs leading-5 text-muted-text">{statusMessage(status, t)}</p>
+          <p className="mt-2 text-xs leading-5 text-muted-text">{codexResult ?? statusMessage(status, t)}</p>
           {(status.errorCode || status.version) ? (
             <details className="mt-3 text-xs text-muted-text">
               <summary className="cursor-pointer font-medium text-secondary-text">

@@ -17,6 +17,7 @@ from src.agent.tools.registry import ToolRegistry
 AGENT_BACKEND_ERROR_CODES = frozenset(
     {
         "command_not_found",
+        "startup_permission_denied",
         "login_required",
         "capability_unsupported",
         "unsupported_agent_arch",
@@ -29,8 +30,13 @@ AGENT_BACKEND_ERROR_CODES = frozenset(
         "tool_roundtrip_failed",
         "resource_cleanup_failed",
         "invalid_timeout",
+        "portfolio_scope_required",
         "invalid_config",
         "authentication_failed",
+        "subscription_required",
+        "model_unavailable",
+        "usage_limit",
+        "rate_limit",
         "runtime_unavailable",
         "unknown_backend_error",
     }
@@ -69,6 +75,7 @@ class AgentRunRequest:
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None
     cancel_event: Optional[threading.Event] = None
     capability_manifest: Optional[Dict[str, Any]] = None
+    model: Optional[str] = None
 
 
 @dataclass

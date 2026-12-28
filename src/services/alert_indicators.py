@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import datetime
 from math import isfinite
 from typing import Any, Dict, Optional
 
 import pandas as pd
+
+from src.core import trading_calendar
 
 
 TECHNICAL_ALERT_TYPES = frozenset({
@@ -128,7 +130,7 @@ def evaluate_indicator_alert(
         columns = ("high", "low", "close")
 
     try:
-        normalized = normalize_ohlcv(df, required_columns=columns, now=now)
+        normalized = normalize_ohlcv(df, required_columns=columns, stock_code=stock_code, now=now)
     except ValueError as exc:
         return IndicatorEvaluation(
             status="degraded",
@@ -179,6 +181,7 @@ def normalize_ohlcv(
     df: Any,
     *,
     required_columns: tuple[str, ...],
+    stock_code: str,
     now: Optional[datetime] = None,
 ) -> pd.DataFrame:
     if df is None or getattr(df, "empty", True):
@@ -186,8 +189,10 @@ def normalize_ohlcv(
     if not isinstance(df, pd.DataFrame):
         return pd.DataFrame()
 
+    market = trading_calendar.get_market_for_stock(stock_code)
+    current = trading_calendar.get_market_now(market, now)
     output = pd.DataFrame(index=df.index.copy())
-    output["date"] = _date_series(df)
+    output["date"] = _date_series(df, current)
 
     missing = []
     for canonical in required_columns:
@@ -200,14 +205,34 @@ def normalize_ohlcv(
         missing_text = ", ".join(missing)
         raise ValueError(f"daily data missing {missing_text} column")
 
-    output = output.dropna(subset=list(required_columns)).copy()
+    # A provider can send reverse order, repeated rows or today's partial
+    # candle in the middle of a batch. Never infer session order from iloc.
+    output = output.dropna(subset=["date"]).sort_values("date", kind="stable")
     if output.empty:
-        return output
-    output = _drop_partial_today(output, now=now)
-    if output.empty:
-        return output.reset_index(drop=True)
-    output = output.sort_values(by="date", kind="stable", na_position="first").reset_index(drop=True)
-    return output
+        raise ValueError("Daily data missing valid session dates")
+    if output["date"].iloc[-1].date() > current.date():
+        raise ValueError("Daily data contains a future session")
+    sessions = trading_calendar.closed_alert_sessions(market, output["date"].iloc[0].date(), current)
+    if sessions is None:
+        raise ValueError("Trading calendar unavailable; cannot verify closed daily bars")
+    if not sessions:
+        return output.iloc[:0]
+    output = output.loc[output["date"].dt.date.isin(sessions)].drop_duplicates()
+    if output["date"].duplicated().any():
+        raise ValueError("Conflicting daily bars for the same trading session")
+    if output.empty or output["date"].iloc[-1].date() != sessions[-1]:
+        raise ValueError(f"Stale daily data: expected closed session {sessions[-1]}")
+    if len(output) != len(sessions):
+        raise ValueError("Missing trading session in daily data")
+    for column in required_columns:
+        values = output[column]
+        if values.isna().any() or not values.map(isfinite).all() or (values < 0).any():
+            raise ValueError(f"Invalid daily {column}")
+        if column != "volume" and (values == 0).any():
+            raise ValueError(f"Invalid daily {column}")
+    if {"high", "low", "close"}.issubset(output) and not output["close"].between(output["low"], output["high"]).all():
+        raise ValueError("Daily close outside high/low range")
+    return output.reset_index(drop=True)
 
 
 def _evaluate_ma(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> IndicatorEvaluation:
@@ -475,30 +500,26 @@ def _find_column(df: pd.DataFrame, canonical: str) -> Optional[Any]:
     return None
 
 
-def _date_series(df: pd.DataFrame) -> pd.Series:
+def _date_series(df: pd.DataFrame, current: datetime) -> pd.Series:
     date_column = _find_column(df, "date")
     if date_column is not None:
-        return pd.to_datetime(df[date_column], errors="coerce")
-    index = df.index
-    if isinstance(index, pd.DatetimeIndex):
-        return pd.Series(index.to_pydatetime(), index=df.index)
-    return pd.Series([pd.NaT] * len(df), index=df.index)
+        values = df[date_column]
+    elif isinstance(df.index, pd.DatetimeIndex):
+        values = pd.Series(df.index, index=df.index)
+    else:
+        return pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
 
+    def session_day(value):
+        # Compact YYYYMMDD integers are dates, never Unix nanoseconds.
+        try:
+            day = pd.Timestamp(str(value).strip())
+            if day.tzinfo is not None:
+                day = day.tz_convert(current.tzinfo)
+            return day.date()
+        except (TypeError, ValueError, OverflowError):
+            return pd.NaT
 
-def _drop_partial_today(df: pd.DataFrame, *, now: Optional[datetime] = None) -> pd.DataFrame:
-    current = now or datetime.now()
-    if current.time() >= time(16, 0):
-        return df
-    try:
-        parsed = pd.to_datetime(df["date"].iloc[-1], errors="coerce")
-    except (KeyError, IndexError, TypeError, ValueError, OverflowError):
-        return df.iloc[:-1].copy()
-    if pd.isna(parsed):
-        return df.iloc[:-1].copy()
-    last_date = parsed.date()
-    if last_date == current.date():
-        return df.iloc[:-1].copy()
-    return df
+    return pd.to_datetime(values.map(session_day), errors="coerce")
 
 
 def _latest_timestamp(df: pd.DataFrame) -> Optional[datetime]:

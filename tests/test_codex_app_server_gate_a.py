@@ -586,6 +586,7 @@ def test_large_request_is_fully_written_across_pipe_capacity(tmp_path: Path) -> 
 def test_tool_result_write_timeout_is_published_before_cleanup(monkeypatch) -> None:
     client, process = _blocked_stdin_transport(request_timeout=5)
     client._thread_tools["thread-1"] = {"probe"}
+    client._active_tool_turns["thread-1"] = "turn-1"
     monkeypatch.setattr(
         client._tool_runner,
         "execute",
@@ -606,13 +607,65 @@ def test_tool_result_write_timeout_is_published_before_cleanup(monkeypatch) -> N
                     "tool": "probe",
                     "arguments": {"label": "alpha"},
                 },
-            }
+            },
+            claimed=True,
         )
 
         with pytest.raises(GateAError) as exc_info:
             client._raise_if_fatal()
         assert exc_info.value.code == "timeout"
         assert process.poll() is not None
+    finally:
+        client.close()
+
+
+def test_dynamic_tools_wait_for_confirmed_turn_and_reject_replays(monkeypatch) -> None:
+    client = CodexAppServerTransport(
+        ["unused"], tool_surface=ToolSurface.empty(), tool_context=ToolAccessContext(),
+    )
+    client._thread_tools["t"] = {"probe"}
+    calls, replies = [], []
+
+    def frame(request_id, call, turn="actual", thread="t"):
+        client._route_message({"id": request_id, "method": "item/tool/call", "params": {
+            "threadId": thread, "turnId": turn, "tool": "probe", "callId": call,
+            "arguments": {"label": call},
+        }})
+
+    def start(method, params, **kwargs):
+        assert method == "turn/start"
+        frame(2, "other", turn="wrong")
+        frame(3, "legit")
+        frame(4, "legit")  # duplicate call with another JSON-RPC id
+        frame(3, "replayed")  # duplicate JSON-RPC id
+        frame(5, None)
+        frame(6, "missing", turn=None)
+        frame(7, "wrong-thread", thread="other")
+        assert not calls
+        return {"turn": {"id": "actual"}}
+
+    def execute(name, arguments, context):
+        calls.append(arguments["label"])
+        return {"ok": True, "result_text": "{}"}
+
+    def write(message, **kwargs):
+        replies.append((message["id"], message["result"]["success"]))
+        if message["result"]["success"]:
+            client._route_message({"method": "turn/completed", "params": {
+                "threadId": "t", "turn": {"id": "actual", "status": "completed"},
+            }})
+
+    monkeypatch.setattr(client, "request", start)
+    monkeypatch.setattr(client._tool_runner, "execute", execute)
+    monkeypatch.setattr(client, "_write_message", write)
+    try:
+        frame(1, "premature")
+        client.run_turn("t", "fixture", timeout=2)
+        frame(8, "late")
+        client._tool_pool.shutdown(wait=True)
+        assert calls == ["legit"]
+        assert len(client.tool_calls) == 1
+        assert sorted(replies) == [(key, key == 3) for key in range(1, 9)]
     finally:
         client.close()
 

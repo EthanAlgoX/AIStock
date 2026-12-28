@@ -409,8 +409,9 @@ def test_agent_status_exposes_only_compatibility_fields() -> None:
     }
 
 
-def test_agent_models_is_compatible_empty_list_for_codex() -> None:
-    with patch("api.v1.endpoints.agent.get_config", return_value=_codex_config()):
+def test_agent_models_empty_when_codex_is_not_authenticated() -> None:
+    with patch("api.v1.endpoints.agent.get_config", return_value=_codex_config()), \
+         patch.object(agent_endpoint, "_get_agent_chat_status", return_value={"available": False}):
         response = asyncio.run(agent_endpoint.get_agent_models())
     assert response.models == []
 

@@ -368,3 +368,194 @@ def test_api_plan_contract_and_unsupported_request_do_not_start_models(workspace
         assert client.put(f"/portfolio-research/{account_id}/600519/plan", json={"runAt": "25:00"}).status_code == 422
         assert client.put(f"/portfolio-research/{account_id}/600519/plan", json={"strategyVersionId": 999999}).status_code == 422
         assert client.get("/portfolio-research/9999/600519/plan").status_code == 404
+
+
+def _complete_report(workspace, run_id, score=70):
+    workspace._store_artifact(run_id, "ResearchReport", "stock research", {"result": {"report": {
+        "summary": {"analysis_summary": "frozen report", "sentiment_score": score}}}})
+    workspace._finish_run(run_id, "completed", summary={})
+
+
+@pytest.mark.parametrize("change", ["increase", "reopen", "new_method", "next_session", "legacy"])
+def test_research_revision_through_portfolio_and_workspace_http(workspace, tmp_path, change):
+    """Exercise public routes on one disposable database. Only model execution and delivery are stubbed."""
+    from fastapi.testclient import TestClient
+    from api.app import create_app
+
+    client = TestClient(create_app(static_dir=tmp_path / "empty-static"),
+                        base_url="http://127.0.0.1", client=("127.0.0.1", 43210))
+    portfolio = "/api/v1/portfolio"
+    research = "/api/v1/workspace/portfolio-research"
+    account = client.post(f"{portfolio}/accounts", json={
+        "name": "Isolated", "market": "cn", "base_currency": "CNY",
+    })
+    assert account.is_success, account.text
+    account_id = account.json()["id"]
+
+    def trade(side, price):
+        result = client.post(f"{portfolio}/trades", json={
+            "account_id": account_id, "symbol": "600519", "market": "cn", "currency": "CNY",
+            "trade_date": date.today().isoformat(), "side": side, "quantity": 10, "price": price,
+        })
+        assert result.is_success, result.text
+
+    def submit():
+        result = client.post(f"/api/v1/workspace/tasks/{task['id']}/runs", json={"triggerType": "schedule"})
+        assert result.status_code == 202, result.text
+        return result.json()
+
+    trade("buy", 100)
+    plan = client.put(f"{research}/{account_id}/600519/plan", json={"dailyEnabled": True, "dailyNotify": True})
+    assert plan.is_success, plan.text
+    task = plan.json()["task"]
+    with patch("src.services.workspace_service._WORKERS") as workers, \
+            patch("src.notification.NotificationService.send_with_results") as send, \
+            patch.object(PortfolioResearchService, "_research_session", return_value="2026-09-21") as effective:
+        first = submit()
+        assert submit()["id"] == first["id"]
+        _complete_report(workspace, first["id"], 30)
+        assert submit()["id"] == first["id"]
+        assert client.get(research).json()["items"][0]["brief"]["holdingRecommendation"]["score"] == 30
+        if change == "increase":
+            trade("buy", 140)
+            reason = "position_changed"
+        elif change == "reopen":
+            trade("sell", 110)
+            assert not client.get(research).json()["items"]
+            assert not PortfolioResearchService(workspace).notify_scheduled_brief(first["id"], task)
+            trade("buy", 100)
+            reason = "position_changed"
+        elif change == "new_method":
+            response = client.patch(f"/api/v1/workspace/tasks/{task['id']}", json={"objective": "new method"})
+            assert response.is_success, response.text
+            reason = "method_changed"
+        elif change == "next_session":
+            effective.return_value = "2026-09-22"
+            reason = "session_changed"
+        else:
+            with workspace.db.session_scope() as session:
+                row = session.get(WorkspaceRunRecord, first["id"])
+                snapshot = json.loads(row.task_snapshot_json)
+                snapshot.pop("portfolioRevision")
+                row.task_snapshot_json = json.dumps(snapshot)
+            reason = "unverified_snapshot"
+        item = client.get(research).json()["items"][0]
+        assert not item["run"]["currentSession"] and item["run"]["staleReason"] == reason
+        assert item["brief"] is None and item["decision"] is None
+        assert not PortfolioResearchService(workspace).notify_scheduled_brief(first["id"], task)
+        send.assert_not_called()
+        second = submit()
+        assert second["id"] != first["id"] and workers.submit.call_count == 2
+        context = second["taskSnapshot"]["portfolioContext"]
+        assert (context["quantity"], context["avg_cost"]) == ((20, 120) if change == "increase" else (10, 100))
+        assert "_lot_revision" not in json.dumps(context)
+        _complete_report(workspace, second["id"])
+        current = client.get(research).json()["items"][0]
+        assert current["run"]["currentSession"] and not current["run"]["staleReason"]
+        scores = [p["score"] for p in current["brief"]["recommendationHistory"]]
+        assert scores == ([30, 70] if change == "next_session" else [70])
+        old = client.get(f"/api/v1/workspace/runs/{first['id']}").json()
+        assert old["taskSnapshot"]["portfolioContext"]["avg_cost"] == 100
+        assert old["status"] == "completed"
+
+
+def test_pending_revision_and_late_completion_do_not_replace_current_holding(workspace):
+    service = PortfolioResearchService(workspace)
+    account_id = holding(service)
+    task = make_task(workspace, account_id)
+    task = workspace.update_task(task["id"], {"config": {**task["config"], "portfolioDailyNotify": True}})
+    with patch("src.services.workspace_service._WORKERS"):
+        old = workspace.create_run(task["id"], "schedule")
+        holding(service, cost=200)  # Same ticker, different account.
+        service.portfolio.record_trade(account_id=account_id, symbol="000001", trade_date=date.today(),
+                                       side="buy", quantity=10, price=140)
+        assert service.run(account_id, "600519")["id"] == old["id"]
+        service.portfolio.record_trade(account_id=account_id, symbol="600519", trade_date=date.today(),
+                                       side="buy", quantity=10, price=140)
+        new = service.run(account_id, "600519")
+    assert new["id"] != old["id"]
+    _complete_report(workspace, new["id"], 85)
+    _complete_report(workspace, old["id"], 10)
+    with patch("src.notification.NotificationService.send_with_results") as send:
+        assert not service.notify_scheduled_brief(old["id"], task)
+        send.assert_not_called()
+    item = next(i for i in service.dashboard()["items"] if i["taskId"] == task["id"])
+    assert item["run"]["id"] == new["id"]
+    assert [p["score"] for p in item["brief"]["recommendationHistory"]] == [85]
+
+
+def test_daily_notifications_enabled_then_revoked_cannot_resume_old_dispatch(workspace):
+    service = PortfolioResearchService(workspace)
+    task = make_task(workspace, holding(service))
+    task = workspace.update_task(task["id"], {"config": {**task["config"], "portfolioDailyNotify": True}})
+    with patch("src.services.workspace_service._WORKERS"):
+        run = workspace.create_run(task["id"], "schedule")
+    _complete_report(workspace, run["id"])
+    with patch("src.notification.NotificationService.send_with_results") as send:
+        workspace.update_task(task["id"], {"config": {**task["config"], "portfolioDailyNotify": False}})
+        assert not service.notify_scheduled_brief(run["id"], task)
+        workspace.update_task(task["id"], {"config": task["config"]})
+        assert not service.notify_scheduled_brief(run["id"], task)
+        send.assert_not_called()
+
+
+def test_position_change_while_waiting_in_queue_prevents_model_call(workspace):
+    from threading import Event
+    service = PortfolioResearchService(workspace)
+    account = holding(service)
+    task = make_task(workspace, account)
+    with patch("src.services.workspace_service._WORKERS"):
+        run = workspace.create_run(task["id"])
+    service.portfolio.record_trade(account_id=account, symbol="600519", trade_date=date.today(),
+                                   side="sell", quantity=10, price=120)
+    with patch.object(workspace, "_execute_agent_task") as model, patch("src.notification.NotificationService") as notify:
+        workspace._execute_run(run["id"], Event())
+        assert workspace.get_run(run["id"])["status"] == "cancelled"
+        model.assert_not_called()
+        notify.assert_not_called()
+
+
+def test_dashboard_and_research_context_ignore_partial_closes_and_lunch_quotes(workspace):  # noqa: F811
+    from types import SimpleNamespace
+    from src.storage import StockDaily
+    from tests.portfolio_clock import SHANGHAI_CLOSED, valuation_clock
+
+    service = PortfolioResearchService(workspace)
+    account = service.portfolio.create_account(name="Test", broker=None, market="cn", base_currency="CNY")
+    service.portfolio.record_trade(account_id=account["id"], symbol="600519", market="cn",
+                                   trade_date=date(2026, 1, 5), side="buy", quantity=10, price=100)
+    with workspace.db.session_scope() as session:
+        session.add(StockDaily(code="600519", date=SHANGHAI_CLOSED.date(), close=125))
+    sample = SimpleNamespace(price=160, provider_timestamp=SHANGHAI_CLOSED.replace(hour=12, minute=59))
+    with valuation_clock(SHANGHAI_CLOSED.replace(hour=13, minute=1)), patch(
+        "data_provider.base.DataFetcherManager.get_realtime_quote", return_value=sample,
+    ) as quote:
+        context = matching_context(service.portfolio, "600519", account["id"])
+        assert not context["price_available"] and context["price_stale"]
+        quote.assert_not_called()
+        item = service.dashboard(refresh=True)["items"][0]
+        assert item["alerts"] == ["price_unverified"]
+        assert item["position"]["unrealized_pnl_pct"] is None
+        quote.assert_called_once()
+    with valuation_clock(SHANGHAI_CLOSED):
+        current = service.dashboard()["items"][0]
+        assert current["alerts"] == ["profit_review"]
+        assert current["position"]["unrealized_pnl_pct"] == 25
+
+
+def test_quote_refresh_does_not_invalidate_lots_but_live_method_edit_does(workspace):  # noqa: F811
+    from src.storage import StockDaily
+    service = PortfolioResearchService(workspace)
+    task = make_task(workspace, holding(service))
+    skill = workspace.create_skill({"id": "holding-review", "name": "持仓复核", "instructions": "检查价格变化"})
+    task = workspace.update_task(task["id"], {"capabilities": _empty_bindings(skillIds=[skill["id"]])})
+    with patch("src.services.workspace_service._WORKERS"):
+        old = workspace.create_run(task["id"], "schedule")
+        _complete_report(workspace, old["id"])
+        with workspace.db.session_scope() as session:
+            session.add(StockDaily(code="600519", date=date.today(), close=128))
+        assert workspace.create_run(task["id"], "schedule")["id"] == old["id"]
+        assert service.dashboard()["items"][0]["run"]["currentSession"]
+        workspace.update_skill(skill["id"], {"instructions": "核实财报日期"})
+        assert service.dashboard()["items"][0]["run"]["staleReason"] == "method_changed"
+        assert workspace.create_run(task["id"], "schedule")["id"] != old["id"]

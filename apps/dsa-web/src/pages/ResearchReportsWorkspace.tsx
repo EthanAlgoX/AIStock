@@ -1,3 +1,4 @@
+import ResearchExecutionReceipt from '../components/agent/ResearchExecutionReceipt';
 import { uiLocale } from '../utils/uiLanguage';
 import { translateSource } from '../i18n/localize';
 import { useUiLanguage } from "../contexts/UiLanguageContext";
@@ -149,6 +150,7 @@ export default function ResearchReportsWorkspace({ mode }: { mode: "research" | 
           {tx("策略账户更新")} · <Link className="text-primary hover:underline" to={`/runs/${encodeURIComponent(selectedId)}`}>{tx("运行详情与数据来源")}</Link>
         </p> : selected ? <>
           {contextFirst && runContext}
+          <ResearchExecutionReceipt run={selected} />
 
           {selected.artifacts.length ? <StockResearchArtifacts key={selected.id} artifacts={visibleWorkspaceArtifacts(selected.artifacts)} researchPresentation={mode === "research" ? "memo" : "default"} /> : <div className="py-16 text-center"><FileText className="mx-auto mb-4 h-7 w-7 text-muted-text" /><p className="text-sm text-secondary-text">{isRunActive(selected) ? tx("正在准备证据与报告，成果生成后会自动显示。") : tx("本次运行没有生成报告，可查看运行详情了解原因。")}</p></div>}
           {mode === "research" && !isRunActive(selected) && selected.artifacts.length > 0 && <div className="my-5 flex flex-wrap gap-3"><Link className="btn-secondary" to={`/expert-review?sourceRun=${selected.id}`}>{tx("邀请专家讨论这份报告")}</Link><Link className="btn-secondary" to={`/overview?runId=${encodeURIComponent(selected.id)}`}>{tx("继续问 Agent")}</Link></div>}

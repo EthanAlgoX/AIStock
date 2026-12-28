@@ -2,6 +2,7 @@
 """Regression tests for realtime quote fallback logging semantics."""
 
 import asyncio
+from datetime import datetime, timedelta
 import importlib.util
 import logging
 import sys
@@ -250,3 +251,67 @@ def test_pipeline_logs_disabled_realtime_once_without_fetching_quote(caplog):
         if "历史收盘价继续分析" in record.message
     ]
     assert downgrade_logs == ["贵州茅台(600519) 实时行情已禁用，使用历史收盘价继续分析"]
+
+
+@patch("src.config.get_config")
+def test_alert_priority_uses_only_verified_whole_quote(mock_get_config):
+    mock_get_config.return_value = SimpleNamespace(
+        enable_realtime_quote=True, realtime_source_priority="efinance,akshare_em",
+    )
+    for invalid_time in [None, "2026-05-18T01:00:00Z", "2026-05-18T02:00:01Z"]:
+        primary = _make_quote(source=RealtimeSource.EFINANCE, provider_timestamp=invalid_time)
+        secondary = _make_quote(provider_timestamp="2026-05-18T01:59:59Z")
+        secondary.price = 1234
+        manager = DataFetcherManager(fetchers=[
+            _DummyFetcher("EfinanceFetcher", 0, result=primary),
+            _DummyFetcher("AkshareFetcher", 1, result=secondary),
+        ])
+        with patch.object(manager, "_utc_now_iso", return_value="2026-05-18T02:00:00Z"):
+            selected = manager.get_realtime_quote("600519", prefer_verified=True)
+        assert selected is secondary and selected.price == 1234
+        assert selected.fallback_from == "efinance"
+        assert primary.is_stale is (None if invalid_time is None else True)
+
+
+@pytest.mark.parametrize("code,stamp,expected,calls", [
+    ("600519", "2026-05-20T09:31:00+08:00", 1234, 1),
+    ("600519", "2026-05-20T13:01:00+08:00", 1234, 1),
+    ("HK00700", "2026-05-20T13:01:00+08:00", 1234, 1),
+    ("AAPL", "2026-05-20T09:31:00-04:00", 1234, 1),
+    ("600519", "2026-05-20T10:00:00+08:00", 1688, 0),
+    ("600519", "2026-05-20T11:31:00+08:00", None, 0),
+])
+def test_portfolio_can_bypass_recent_off_session_quote(code, stamp, expected, calls):
+    from src.services.portfolio_service import PortfolioService
+    from tests.portfolio_clock import valuation_clock
+
+    now = datetime.fromisoformat(stamp)
+    primary = _make_quote(code=code, source=RealtimeSource.TENCENT,
+                          provider_timestamp=(now - timedelta(seconds=62)).isoformat())
+    secondary = _make_quote(code=code, source=RealtimeSource.SINA,
+                            provider_timestamp=(now - timedelta(seconds=1)).isoformat())
+    secondary.price = 1234
+    first, second = {
+        "600519": ("EfinanceFetcher", "AkshareFetcher"),
+        "HK00700": ("LongbridgeFetcher", "AkshareFetcher"),
+        "AAPL": ("LongbridgeFetcher", "YfinanceFetcher"),
+    }[code]
+    backup = _DummyFetcher(second, 1, result=secondary)
+    manager = DataFetcherManager(fetchers=[_DummyFetcher(first, 0, result=primary), backup])
+    config = SimpleNamespace(enable_realtime_quote=True, realtime_source_priority="efinance,akshare_em")
+    with valuation_clock(now), patch("src.config.get_config", return_value=config), \
+            patch.object(manager, "_utc_now_iso", return_value=stamp), \
+            patch.object(backup, "get_realtime_quote", wraps=backup.get_realtime_quote) as fetch, \
+            patch("data_provider.base.DataFetcherManager", return_value=manager):
+        # Other verified consumers retain their existing freshness policy.
+        assert manager.get_realtime_quote(code, prefer_verified=True) is primary
+        fetch.assert_not_called()
+        price = PortfolioService._fetch_realtime_position_price(code)
+        assert fetch.call_count == calls
+        if expected is None:
+            assert price is None
+        else:
+            chosen = secondary if calls else primary
+            assert price.price == expected
+            assert price.provider == chosen.source.value
+            assert price.observed_at == datetime.fromisoformat(chosen.provider_timestamp)

@@ -4,10 +4,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentBackendStatusResponse } from '../../../types/systemConfig';
 import { AgentBackendStatusPanel } from '../AgentBackendStatusPanel';
 
-const { getStatus, previewStatus } = vi.hoisted(() => ({
+const { getStatus, previewStatus, liveStatus } = vi.hoisted(() => ({
   getStatus: vi.fn(),
   previewStatus: vi.fn(),
+  liveStatus: vi.fn(),
 }));
+
+vi.mock('../../../api/agent', () => ({ agentApi: { getStatus: liveStatus } }));
 
 vi.mock('../../../api/systemConfig', () => ({
   systemConfigApi: {
@@ -66,6 +69,7 @@ function renderPanel(overrides: Partial<React.ComponentProps<typeof AgentBackend
 
 describe('AgentBackendStatusPanel', () => {
   beforeEach(() => {
+    liveStatus.mockReset();
     getStatus.mockReset().mockResolvedValue(litellmStatus);
     previewStatus.mockReset().mockResolvedValue(codexStatus);
   });
@@ -93,9 +97,39 @@ describe('AgentBackendStatusPanel', () => {
     }));
     expect(getStatus).not.toHaveBeenCalled();
     expect(await screen.findByText('Codex Agent')).toBeInTheDocument();
+    expect(liveStatus).not.toHaveBeenCalled();
+    expect(screen.getByText('待保存验证')).toBeVisible();
+    expect(screen.queryByText('可以尝试')).not.toBeInTheDocument();
+    expect(screen.getByText(/本机已安装兼容的 Codex/)).toBeInTheDocument();
     expect(screen.getByText('实验功能')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /真实测试/ })).not.toBeInTheDocument();
   });
+
+  it('checks the saved account and forces a fresh probe after signing in', async () => {
+    liveStatus.mockResolvedValueOnce({ ...codexStatus, available: false, errorCode: 'login_required' })
+      .mockResolvedValueOnce({ ...codexStatus, route: 'chatgpt_subscription', accountType: 'chatgpt',
+        isolationVerified: true, modelCount: 12 });
+    renderPanel({ selectedBackend: 'codex_app_server' });
+    expect(await screen.findByText(/使用 ChatGPT 账号登录 Codex/)).toBeVisible();
+    expect(liveStatus).toHaveBeenCalledWith(false);
+    expect(screen.getByText('需要处理')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '刷新状态' }));
+    expect(await screen.findByText(/可选模型 12 个/)).toBeVisible();
+    expect(liveStatus).toHaveBeenLastCalledWith(true);
+    expect(screen.getByText('可以尝试')).toBeVisible();
+    expect(previewStatus).not.toHaveBeenCalled();
+    expect(getStatus).not.toHaveBeenCalled();
+  });
+
+  it.each([{ accountType: 'apiKey' }, { isolationVerified: false }, { route: 'unknown' }])(
+    'does not show a usable subscription with unverified metadata %o', async (overrides) => {
+      liveStatus.mockResolvedValueOnce({ ...codexStatus, route: 'chatgpt_subscription', accountType: 'chatgpt',
+        isolationVerified: true, ...overrides });
+      renderPanel({ selectedBackend: 'codex_app_server' });
+      expect(await screen.findByText('需要处理')).toBeVisible();
+      expect(screen.queryByText('可以尝试')).not.toBeInTheDocument();
+    },
+  );
 
   it('shows independent Agent ownership boundaries and runtime metadata', async () => {
     previewStatus.mockResolvedValueOnce(externalRuntimeStatus);

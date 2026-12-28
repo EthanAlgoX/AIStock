@@ -23,6 +23,10 @@ export interface ChatRequest {
 }
 
 export interface ChatStreamRequest extends ChatRequest {
+  automatic_review?:
+    | { focus: ReviewFocus; codex_model?: string; claude_code?: never }
+    | { focus: ReviewFocus; claude_code: true; codex_model?: never };
+  model?: string;
   session_id?: string;
   request_id?: string;
   context?: unknown;
@@ -40,7 +44,75 @@ export interface ChatResponse {
   error?: string;
 }
 
-export type AgentStatusResponse = AgentBackendStatusResponse;
+export interface AgentStatusResponse extends AgentBackendStatusResponse {
+  accountType?: 'chatgpt' | 'apiKey' | 'none' | 'unknown';
+  route?: 'chatgpt_subscription' | 'api_key' | 'custom' | 'unknown';
+  isolationVerified?: boolean;
+  modelCount?: number;
+}
+
+export type ReviewFocus = 'evidence' | 'counterexample' | 'risk';
+export type ReviewTarget = 'codex_app_server' | 'manual' | 'claude_code_export' | 'workbuddy_export';
+
+interface ReviewClient {
+  detected: boolean;
+  version?: string | null;
+  error_code: string;
+}
+
+interface ClaudeHandshake {
+  verified: boolean;
+  credential: 'none' | 'auth_token' | 'api_key' | 'claude_ai' | 'other';
+  plan_verified: boolean;
+  extra_usage_disabled: boolean;
+  usage_command: boolean;
+}
+
+export type ReviewConnection = ReviewClient & {
+  available: boolean;
+  login: 'unknown' | 'none' | 'oauth' | 'api_key' | 'auth_token' | 'other';
+  isolated_login: 'unknown' | 'none' | 'oauth' | 'api_key' | 'auth_token' | 'other';
+  subscription_verified: boolean;
+  metering_locked: boolean;
+  isolation_verified: boolean;
+} & ({
+  target: 'claude_code';
+  may_check_usage?: boolean;
+  native_credential?: 'none' | 'api_key' | 'claude_ai' | 'other';
+  usage_verified?: boolean;
+  handshake?: ClaudeHandshake;
+  isolated_handshake?: ClaudeHandshake;
+} | {
+  target: 'workbuddy';
+  clients?: (ReviewClient & { edition: 'cn' | 'global' })[];
+  offline_protocol?: Partial<Record<'cn' | 'global', 'initialized' | 'unsupported' | 'untrusted' | 'timeout' | 'failed'>>;
+});
+
+export interface AutomaticOutcome {
+  target: ReviewConnection['target'] | 'codex_auto';
+  state: AgentReview['state'];
+  error_code: string | null;
+}
+
+export interface AgentReview {
+  request_id: string;
+  target: ReviewTarget | AutomaticOutcome['target'];
+  state: 'running' | 'cancelled' | 'awaiting_import' | 'completed' | 'failed' | 'unknown' | 'blocked';
+  evidence: string;
+  fingerprint: string;
+  created_at: string;
+  receipt?: { opinion?: string; origin?: string; model?: string; error_code?: string | null; focus?: ReviewFocus;
+    connection?: ReviewConnection; submitted?: boolean | null; extra_usage_disabled?: boolean;
+    requested_model?: string | null; model_source?: string; tool_count?: number; isolation_verified?: boolean; route?: string;
+    primary_model?: string; account_type?: string; identity_verified?: boolean };
+}
+
+export interface AgentModel {
+  deploymentId: string;
+  model: string;
+  provider: string;
+  isPrimary: boolean;
+}
 
 export interface SkillInfo {
   id: string;
@@ -62,10 +134,15 @@ export interface ChatSessionItem {
 }
 
 export interface ChatSessionMessage {
+  automatic_reviews?: AutomaticOutcome[];
   id: string;
   role: 'user' | 'assistant';
   content: string;
   created_at: string | null;
+  receipt?: {
+    backend: 'codex_app_server'; route: 'chatgpt_subscription'; isolation_verified: true;
+    requested_model: string | null; model: string; model_source: 'turn' | 'thread'; tool_count: number;
+  };
 }
 
 export interface ChatSessionDetail {
@@ -87,9 +164,35 @@ export const agentApi = {
     const response = await apiClient.get<SkillsResponse>('/api/v1/agent/skills');
     return response.data;
   },
-  async getStatus(): Promise<AgentStatusResponse> {
-    const response = await apiClient.get<Record<string, unknown>>('/api/v1/agent/status');
+  async getStatus(refresh = false): Promise<AgentStatusResponse> {
+    const response = await apiClient.get<Record<string, unknown>>(refresh ? '/api/v1/agent/status?refresh=true' : '/api/v1/agent/status');
     return toCamelCase<AgentStatusResponse>(response.data);
+  },
+  async reviewConnections(): Promise<ReviewConnection[]> {
+    return (await apiClient.get<ReviewConnection[]>('/api/v1/agent/reviews/connections', { timeout: 45000 })).data;
+  },
+
+  async checkReviewSubscriptions(): Promise<ReviewConnection[]> {
+    return (await apiClient.post<ReviewConnection[]>('/api/v1/agent/reviews/subscriptions/check', {}, { timeout: 90000 })).data;
+  },
+  async listReviews(sessionId: string, messageId: string): Promise<AgentReview[]> {
+    return (await apiClient.get<AgentReview[]>('/api/v1/agent/reviews', {
+      params: { session_id: sessionId, message_id: messageId },
+    })).data;
+  },
+  async requestReview(payload: { request_id: string; message_id: number; session_id: string;
+    target: ReviewTarget; evidence: string; model?: string; focus?: ReviewFocus }): Promise<AgentReview> {
+    return (await apiClient.post<AgentReview>('/api/v1/agent/reviews', payload, { timeout: 90000 })).data;
+  },
+  async cancelReview(id: string): Promise<AgentReview> {
+    return (await apiClient.post<AgentReview>('/api/v1/agent/reviews/' + encodeURIComponent(id) + '/cancel')).data;
+  },
+  async importReview(payload: { request_id: string; fingerprint: string; opinion: string }): Promise<AgentReview> {
+    return (await apiClient.post<AgentReview>('/api/v1/agent/reviews/' + payload.request_id + '/receipt', payload)).data;
+  },
+  async getModels(): Promise<AgentModel[]> {
+    const { data } = await apiClient.get('/api/v1/agent/models');
+    return toCamelCase<{ models: AgentModel[] }>(data).models;
   },
   async getChatSessions(limit = 50): Promise<ChatSessionItem[]> {
     const response = await apiClient.get<{ sessions: ChatSessionItem[] }>('/api/v1/agent/chat/sessions', { params: { limit } });

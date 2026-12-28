@@ -113,9 +113,7 @@ class TelegramSender:
                 )
 
         except Exception as e:
-            logger.error(f"发送 Telegram 消息失败: {e}")
-            import traceback
-            logger.debug(traceback.format_exc())
+            logger.error("发送 Telegram 消息失败: %s", type(e).__name__)
             return False
 
     def _send_telegram_message(
@@ -142,32 +140,33 @@ class TelegramSender:
         if message_thread_id:
             payload['message_thread_id'] = message_thread_id
 
-        max_retries = 3
+        managed = getattr(self, "_durable_delivery", False)
+        max_retries = 1 if managed else 3
         for attempt in range(1, max_retries + 1):
             try:
-                response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10)
+                response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10, allow_redirects=not managed)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
-                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {e}, "
+                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {type(e).__name__}, "
                                    f"retrying in {delay}s...")
                     time.sleep(delay)
                     continue
                 else:
-                    logger.error(f"Telegram request failed after {max_retries} attempts: {e}")
+                    logger.error(f"Telegram request failed after {max_retries} attempts: {type(e).__name__}")
                     return False
 
             if response.status_code == 200:
                 result = response.json()
-                if result.get('ok'):
+                if result.get('ok') is True:
                     logger.info("Telegram 消息发送成功")
                     return True
                 else:
                     error_desc = result.get('description', '未知错误')
-                    logger.error(f"Telegram 返回错误: {error_desc}")
+                    logger.error("Telegram 返回错误")
 
                     # If Markdown parsing failed, fall back to plain text
-                    if self._should_fallback_to_plain_text(error_desc=error_desc):
+                    if result.get("ok") is False and self._should_fallback_to_plain_text(error_desc=error_desc):
                         if self._send_plain_text_fallback(api_url, payload, text, timeout_seconds=timeout_seconds):
                             return True
 
@@ -190,11 +189,10 @@ class TelegramSender:
                                    f"(attempt {attempt}/{max_retries}), retrying in {delay}s...")
                     time.sleep(delay)
                     continue
-                if self._should_fallback_to_plain_text(response_text=response.text):
+                if (not managed or response.status_code == 400) and self._should_fallback_to_plain_text(response_text=response.text):
                     if self._send_plain_text_fallback(api_url, payload, text, timeout_seconds=timeout_seconds):
                         return True
                 logger.error(f"Telegram 请求失败: HTTP {response.status_code}")
-                logger.error(f"响应内容: {response.text}")
                 return False
 
         return False
@@ -228,9 +226,10 @@ class TelegramSender:
         plain_payload['text'] = text
 
         try:
-            response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10)
+            response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10,
+                                     allow_redirects=not getattr(self, "_durable_delivery", False))
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            logger.error(f"Telegram plain-text fallback failed: {e}")
+            logger.error("Telegram plain-text fallback failed: %s", type(e).__name__)
             return False
 
         if response.status_code == 200:
@@ -238,19 +237,16 @@ class TelegramSender:
                 result = response.json()
             except ValueError:
                 logger.error("Telegram 纯文本回退失败: 响应不是有效 JSON")
-                logger.error(f"响应内容: {response.text}")
                 return False
 
-            if result.get('ok'):
+            if result.get('ok') is True:
                 logger.info("Telegram 消息发送成功（纯文本）")
                 return True
 
             logger.error("Telegram 纯文本回退失败: Telegram API 返回 ok=false")
-            logger.error(f"响应内容: {response.text}")
             return False
 
         logger.error(f"Telegram 纯文本回退失败: HTTP {response.status_code}")
-        logger.error(f"响应内容: {response.text}")
         return False
 
     def _send_telegram_chunked(
@@ -354,14 +350,15 @@ class TelegramSender:
             if message_thread_id:
                 data['message_thread_id'] = message_thread_id
             files = {"photo": ("report.png", image_bytes, "image/png")}
-            response = requests.post(api_url, data=data, files=files, timeout=30)
-            if response.status_code == 200 and response.json().get('ok'):
+            response = requests.post(api_url, data=data, files=files, timeout=30,
+                                     allow_redirects=not getattr(self, "_durable_delivery", False))
+            if response.status_code == 200 and response.json().get('ok') is True:
                 logger.info("Telegram 图片发送成功")
                 return True
-            logger.error("Telegram 图片发送失败: %s", response.text[:200])
+            logger.error("Telegram 图片发送失败: HTTP %s", response.status_code)
             return False
         except Exception as e:
-            logger.error("Telegram 图片发送异常: %s", e)
+            logger.error("Telegram 图片发送异常: %s", type(e).__name__)
             return False
 
     def _convert_to_telegram_markdown(self, text: str) -> str:

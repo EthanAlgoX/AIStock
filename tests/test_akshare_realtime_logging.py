@@ -62,6 +62,7 @@ def _make_tencent_payload(
     fields[4] = "5.00"
     fields[5] = "5.10"
     fields[6] = volume
+    fields[30] = "20260308150000"
     fields[31] = "0.19"
     fields[32] = "3.80"
     fields[33] = "5.20"
@@ -98,6 +99,7 @@ def test_sina_realtime_success_logs_endpoint(caplog, monkeypatch, akshare_fetche
         quote = akshare_fetcher._get_stock_realtime_quote_sina("601006")
 
     assert quote is not None
+    assert quote.provider_timestamp == "2026-03-08T15:00:00+08:00"
     assert quote.name == "大秦铁路"
     assert quote.price == 5.19
     assert breaker.successes == ["akshare_sina"]
@@ -158,6 +160,7 @@ def test_tencent_realtime_success_logs_endpoint(caplog, monkeypatch, akshare_fet
         quote = akshare_fetcher._get_stock_realtime_quote_tencent("601006")
 
     assert quote is not None
+    assert quote.provider_timestamp == "2026-03-08T15:00:00+08:00"
     assert quote.name == "大秦铁路"
     assert quote.price == 5.19
     assert quote.volume == 123400

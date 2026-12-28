@@ -234,7 +234,10 @@ describe('agentChatStore.startStream', () => {
     expect(useAgentChatStore.getState().completionBadge).toBe(true);
   });
 
-  it('does not create a session or user message when stopped before accepted', async () => {
+  it.each([false, true])('keeps pre-acceptance stops out of history (Claude preflight: %s)', async (review) => {
+    vi.mocked(agentApi.cancelChatStream).mockResolvedValue({
+      accepted: true, request_id: 'request-before-accepted',
+    });
     vi.mocked(agentApi.chatStream).mockImplementation((_payload, options) => (
       new Promise((_resolve, reject) => {
         options?.signal?.addEventListener('abort', () => {
@@ -247,6 +250,7 @@ describe('agentChatStore.startStream', () => {
       message: '立即停止',
       session_id: 'session-test',
       request_id: 'request-before-accepted',
+      automatic_review: review ? { focus: 'counterexample', claude_code: true } : undefined,
     });
     await Promise.resolve();
 
@@ -255,7 +259,8 @@ describe('agentChatStore.startStream', () => {
     await useAgentChatStore.getState().stopStream();
     await streamPromise;
 
-    expect(agentApi.cancelChatStream).not.toHaveBeenCalled();
+    expect(agentApi.cancelChatStream).toHaveBeenCalledTimes(review ? 1 : 0);
+    if (review) expect(agentApi.cancelChatStream).toHaveBeenCalledWith('request-before-accepted');
     expect(useAgentChatStore.getState().messages).toEqual([]);
     expect(useAgentChatStore.getState().chatError).toBeNull();
   });
@@ -351,7 +356,7 @@ describe('agentChatStore.startStream', () => {
         accepted('request-success', 'session-test', 'codex_app_server'),
         'data: {"type":"thinking","step":1,"message":"分析中"}',
         'data: {"type":"tool_done","tool":"quote","display_name":"行情","success":true,"duration":0.3}',
-        'data: {"type":"done","success":true,"content":"最终分析结果","backend":"codex_app_server"}',
+        'data: {"type":"done","success":true,"content":"最终分析结果","backend":"codex_app_server","assistant_message_id":"42","model":"gpt-delivered","requested_model":"gpt-requested","route":"chatgpt_subscription","isolation_verified":true}',
       ]),
     );
 
@@ -382,6 +387,8 @@ describe('agentChatStore.startStream', () => {
     expect(state.messages[1]).toMatchObject({
       role: 'assistant',
       content: '最终分析结果',
+      id: '42', model: 'gpt-delivered', requestedModel: 'gpt-requested',
+      route: 'chatgpt_subscription', isolationVerified: true,
       skillName: '趋势技能',
       backend: 'codex_app_server',
     });

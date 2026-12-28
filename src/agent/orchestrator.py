@@ -1946,6 +1946,8 @@ def _is_denied_ticker_candidate(candidate: str) -> bool:
 
 def _extract_stock_code(text: str) -> str:
     """Best-effort stock code extraction from free text."""
+    # Ignore JSON literals in pasted data without reserving actual tickers such as TRUE.
+    text = re.sub(r'([:\[,])\s*(?:null|true|false)(?=\s*[,}\]])', r'\1', text)
     # A-share 6-digit — use lookarounds instead of \b because Python's \b
     # does not fire at Chinese-character / digit boundaries.
     m = re.search(r'(?<!\d)((?:[03648]\d{5}|92\d{4}))(?!\d)', text)
@@ -1956,7 +1958,7 @@ def _extract_stock_code(text: str) -> str:
     if m:
         return m.group(1).upper()
     # US ticker — require 2+ uppercase letters bounded by non-alpha chars.
-    for match in re.finditer(r'(?<![a-zA-Z])([A-Z]{2,5}(?:\.[A-Z]{1,2})?)(?![a-zA-Z])', text):
+    for match in re.finditer(r'(?<![a-zA-Z_])([A-Z]{2,5}(?:\.[A-Z]{1,2})?)(?![a-zA-Z_])', text):
         candidate = match.group(1)
         if not _is_denied_ticker_candidate(candidate):
             return candidate
@@ -1971,7 +1973,7 @@ def _extract_stock_code(text: str) -> str:
     if not _LOWERCASE_TICKER_HINTS.search(stripped):
         return ""
 
-    for match in re.finditer(r'(?<![a-zA-Z])([A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?)(?![a-zA-Z])', text):
+    for match in re.finditer(r'(?<![a-zA-Z_])([A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?)(?![a-zA-Z_])', text):
         raw_candidate = match.group(1)
         candidate = raw_candidate.upper()
         if _is_denied_ticker_candidate(candidate):

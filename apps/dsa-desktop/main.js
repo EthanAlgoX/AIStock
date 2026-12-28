@@ -1,7 +1,9 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme } = require('electron');
+const { createDesktopLifecycle, superviseBackend } = require('./lifecycle.js');
+const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const { randomBytes } = require('node:crypto');
 const net = require('net');
 const http = require('http');
 const https = require('https');
@@ -10,6 +12,7 @@ const { pathToFileURL } = require('url');
 
 let mainWindow = null;
 let backendProcess = null;
+let backendRecovery = null;
 let logFilePath = null;
 let backendStartError = null;
 let desktopUpdateState = null;
@@ -1021,7 +1024,8 @@ function waitForHealth(
   intervalMs = 250,
   requestTimeoutMs = 1500,
   shouldAbort = null,
-  onProgress = null
+  onProgress = null,
+  healthId = null
 ) {
   const start = Date.now();
   let attempts = 0;
@@ -1124,6 +1128,10 @@ function waitForHealth(
 
         res.resume();
         if (res.statusCode === 200) {
+          if (healthId && res.headers?.['x-dsa-desktop-health'] !== healthId) {
+            finish(new Error('端口上的服务不是本次启动的 AIStock 后台，已停止连接。'));
+            return;
+          }
           const readyElapsedMs = Date.now() - start;
           emitProgress({
             type: 'ready',
@@ -1173,7 +1181,12 @@ function waitForHealth(
   });
 }
 
+function hasBackend() {
+  return Boolean(backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode);
+}
+
 function startBackend({ port, envFile, dbPath, logDir, host = null }) {
+  if (hasBackend()) throw new Error('AIStock 后台服务已在运行。');
   const backendPath = resolveBackendPath();
   backendStartError = null;
   const launchStartedAt = Date.now();
@@ -1183,6 +1196,10 @@ function startBackend({ port, envFile, dbPath, logDir, host = null }) {
   );
 
   const env = buildBackendEnvironment({ envFile, dbPath, logDir, port, host: bindHost });
+  // A fresh launch can race another listener after findAvailablePort().
+  // Compare the response to this instance ID without sending it in the probe.
+  const healthId = randomBytes(16).toString('hex');
+  env.DSA_DESKTOP_HEALTH_ID = healthId;
 
   const args = buildBackendArgs({ host: bindHost, port });
   let launchMode = '';
@@ -1253,6 +1270,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null }) {
     mode: launchMode,
     command: launchCommand,
     cwd: launchCwd,
+    healthId,
   };
 }
 
@@ -1299,6 +1317,9 @@ function clearBackendProcessIfCurrent(processRef) {
 }
 
 function stopBackend() {
+  // Explicit quit and update installation must disarm any pending restart.
+  backendRecovery?.stop();
+  backendRecovery = null;
   if (!backendProcess) {
     return Promise.resolve();
   }
@@ -1325,8 +1346,9 @@ function stopBackend() {
   if (!processToStop.killed) {
     processToStop.kill('SIGTERM');
   }
-  setTimeout(() => {
-    if (processToStop.killed || processToStop.exitCode !== null || processToStop.signalCode) {
+  // ChildProcess.killed only confirms a signal was sent, not process exit.
+  const forceTimer = setTimeout(() => {
+    if (processToStop.exitCode !== null || processToStop.signalCode) {
       return;
     }
     try {
@@ -1335,7 +1357,7 @@ function stopBackend() {
     }
   }, 3000);
 
-  return waitAndClear();
+  return waitAndClear().finally(() => clearTimeout(forceTimer));
 }
 
 function resolveDesktopVersion() {
@@ -1648,6 +1670,7 @@ async function installDownloadedUpdate() {
     throw new Error('更新尚未下载完成，无法自动安装。');
   }
 
+  lifecycle.beginInstall();
   setDesktopUpdateState({
     status: UPDATE_STATUS.INSTALLING,
     updateMode: UPDATE_MODE.AUTO,
@@ -1659,6 +1682,7 @@ async function installDownloadedUpdate() {
   try {
     logLine('[update] stop backend and backup runtime data before install');
     await stopBackend();
+    if (hasBackend()) throw new Error('后台尚未停止，暂缓安装更新。');
     backupRoot = resolveUpdateBackupRoot();
     cleanupUpdateBackupRoot();
 
@@ -1688,6 +1712,7 @@ async function installDownloadedUpdate() {
     updater.quitAndInstall(true, true);
     return true;
   } catch (error) {
+    lifecycle.cancelInstall();
     if (backupRoot) {
       cleanupUpdateBackupRoot();
     }
@@ -1930,9 +1955,93 @@ ipcMain.handle('desktop:render-share-image', async (event, recordId) => {
   }
 });
 
+const recoveryError = '无法恢复本机后台服务，行情监测、提醒和日报可能已停止。请检查桌面日志并重新启动 AIStock。';
+const healthError = '无法确认本机后台服务状态，已暂停自动恢复。行情监测、提醒和日报可能中断，请检查桌面日志并重新启动 AIStock。';
+
+function showRecoveryPage(state) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const query = state === 'recovering' ? { recovering: '1' }
+    : { error: state === 'unverified' ? healthError : recoveryError };
+  void mainWindow.loadFile(path.join(__dirname, 'renderer', 'loading.html'), { query })
+    .catch(error => logLine('[backend] cannot display recovery status: ' + error.message));
+}
+
+function probeDesktopBackend(url, healthId) {
+  return new Promise(resolve => {
+    // A fresh direct loopback connection. Never send the launch ID, follow
+    // redirects, or treat a TCP connection error as a stalled HTTP server.
+    let connected = false;
+    const request = http.get(url, { agent: false, signal: AbortSignal.timeout(3000) }, response => {
+      response.destroy();
+      if (response.statusCode !== 200) return resolve('unreachable');
+      resolve(response.headers['x-dsa-desktop-health'] === healthId ? 'healthy' : 'mismatch');
+    });
+    request.once('socket', socket => socket.once('connect', () => { connected = true; }));
+    request.on('error', error => resolve(connected && error.code === 'ABORT_ERR' ? 'timeout' : 'unreachable'));
+  });
+}
+
+function monitorDesktopBackend(options, healthUrl, initialId) {
+  const origin = desktopBackendOrigin;
+  const local = ['127.0.0.1', '[::1]'].includes(new URL(healthUrl).hostname);
+  let healthId = initialId;
+  let route = '/';
+  backendRecovery = superviseBackend({
+    child: backendProcess,
+    current: () => backendProcess,
+    running: lifecycle.running,
+    log: logLine,
+    probe: local ? () => probeDesktopBackend(healthUrl, healthId) : null,
+    // Only the direct child handle is eligible. Never launch a PID-based
+    // taskkill or attempt to terminate a user-supplied backend wrapper.
+    terminate: isWindows || process.env.DSA_BACKEND_PATH ? null : async (child, owned) => {
+      if (!owned() || !child.kill('SIGTERM')) return;
+      if (await waitForBackendExit(child, 10_000) || !owned()) return;
+      child.kill('SIGKILL');
+      await waitForBackendExit(child, 3000);
+    },
+    async restart(maySpawn) {
+      // Never connect to an existing listener, change the desktop origin, or
+      // identify processes by port. Only a newly spawned child can take over.
+      await findAvailablePort(options.port, options.port, options.host);
+      if (!maySpawn()) return null;
+      logLine('[backend] restarting owned backend on port ' + options.port);
+      const replacement = startBackend(options);
+      const child = backendProcess;
+      await waitForHealth(healthUrl, 60_000, 250, 1500, () =>
+        (!lifecycle.running() || child !== backendProcess || !hasBackend() || backendStartError)
+          ? 'replacement backend unavailable' : null, null, replacement.healthId);
+      healthId = replacement.healthId;
+      return child;
+    },
+    status(state) {
+      logLine('[backend] recovery ' + state);
+      if (state === 'ready') {
+        desktopBackendOrigin = origin;
+        lifecycle.backendStatus('');
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const url = new URL(buildMainPageUrl(options.port, Date.now(), resolveDesktopConnectHost(options.host)));
+        url.pathname = route;
+        void mainWindow.loadURL(url.href).catch(error => logLine('[backend] restore page: ' + error.message));
+        return;
+      }
+      desktopBackendOrigin = '';
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        const last = mainWindow.webContents.getURL();
+        if (last.startsWith(origin + '/')) route = new URL(last).pathname;
+      }
+      lifecycle.backendStatus(state === 'recovering' ? '正在恢复后台服务' : '后台服务不可用');
+      showRecoveryPage(state);
+      if (state === 'failed') dialog.showErrorBox('AIStock 后台服务不可用', recoveryError);
+      if (state === 'unverified') dialog.showErrorBox('AIStock 后台服务状态异常', healthError);
+    },
+  });
+}
+
 async function createWindow() {
-  desktopBackendOrigin = '';
-  const restoreResult = isWindowsNsisInstalledApp() ? restorePackagedRuntimeStateFromBackup() : null;
+  const reconnect = hasBackend() && desktopBackendOrigin;
+  if (!reconnect) desktopBackendOrigin = '';
+  const restoreResult = !reconnect && isWindowsNsisInstalledApp() ? restorePackagedRuntimeStateFromBackup() : null;
   const macMigrationResult = migrateMacPackagedRuntimeState();
   initLogging();
   if (macMigrationResult.migrated.length) {
@@ -1977,12 +2086,14 @@ async function createWindow() {
       additionalArguments: [`--dsa-desktop-version=${app.getVersion()}`],
     },
   });
+  lifecycle.attach(mainWindow);
   logStartup('BrowserWindow created');
 
   const loadingPath = path.join(__dirname, 'renderer', 'loading.html');
   configureDesktopNavigation(mainWindow.webContents, { loadingPageUrl: pathToFileURL(loadingPath).toString() });
   const loadingPageStartedAt = Date.now();
   await mainWindow.loadFile(loadingPath);
+  if (!lifecycle.running() || mainWindow.isDestroyed()) return;
   logStartup(`Loading page rendered in ${Date.now() - loadingPageStartedAt}ms`);
 
   const applyThemeBackground = () => {
@@ -2015,6 +2126,15 @@ async function createWindow() {
     }
   );
 
+  if (backendRecovery && backendRecovery.state !== 'ready') {
+    showRecoveryPage(backendRecovery.state);
+    return;
+  }
+  if (reconnect) {
+    const backend = new URL(desktopBackendOrigin);
+    await mainWindow.loadURL(buildMainPageUrl(backend.port, Date.now(), backend.hostname));
+    return;
+  }
   const appDir = resolveAppDir();
   const envPath = path.join(appDir, '.env');
   ensureEnvFile(envPath);
@@ -2026,15 +2146,18 @@ async function createWindow() {
 
   const portFindStartedAt = Date.now();
   const port = await findAvailablePort(8000, 8100, backendBindHost);
+  if (!lifecycle.running() || mainWindow.isDestroyed()) return;
   logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
   desktopBackendOrigin = new URL(buildBackendUrl(backendConnectHost, port)).origin;
   logStartup(`App directory=${appDir}`);
 
   const dbPath = path.join(appDir, 'data', 'stock_analysis.db');
   const logDir = path.join(appDir, 'logs');
+  const options = { port, envFile: envPath, dbPath, logDir, host: backendBindHost };
+  let launchInfo;
 
   try {
-    const launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
+    launchInfo = startBackend(options);
     logStartup(`Backend launch mode=${launchInfo.mode}`);
     logStartup(`Backend launch command=${launchInfo.command}`);
     logStartup(`Backend launch cwd=${launchInfo.cwd}`);
@@ -2107,9 +2230,13 @@ async function createWindow() {
         }
         return null;
       },
-      onHealthProgress
+      onHealthProgress,
+      launchInfo.healthId
     );
+    if (!lifecycle.running() || mainWindow.isDestroyed()) return;
     logStartup(`Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`);
+    if (!hasBackend()) throw new Error('Backend exited during startup');
+    monitorDesktopBackend(options, healthUrl, launchInfo.healthId);
     const mainPageStartedAt = Date.now();
     const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
     await mainWindow.loadURL(mainPageUrl);
@@ -2119,30 +2246,18 @@ async function createWindow() {
       void performDesktopUpdateCheck({ notify: true });
     }
   } catch (error) {
+    if (!lifecycle.running() || mainWindow.isDestroyed()) return;
     logStartup(`Startup failed while waiting for health: ${String(error)}`);
     const errorUrl = `file://${loadingPath}?error=${encodeURIComponent(String(error))}`;
     await mainWindow.loadURL(errorUrl);
   }
 }
 
-app.whenReady().then(createWindow);
-
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
+const lifecycle = createDesktopLifecycle({
+  app, dialog, Tray, Menu, nativeImage, hasBackend,
+  open: createWindow, stop: stopBackend, log: logLine,
 });
-
-app.on('window-all-closed', () => {
-  void stopBackend();
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
-
-app.on('before-quit', () => {
-  void stopBackend();
-});
+lifecycle.start();
 
 module.exports = {
   DEFAULT_REQUEST_TIMEOUT_MS,

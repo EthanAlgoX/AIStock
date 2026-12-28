@@ -3,7 +3,11 @@ import { workspaceApi, type WorkspaceRun, type WorkspaceTaskKind } from "../api/
 import { getParsedApiError } from "../api/error";
 import { isExternalPortfolioRun } from "../utils/workspaceOutcome";
 
+import { forgetReceipt, rememberedReceipt, rememberReceipt, UnconfirmedRun } from "../utils/runReceipt";
+
 type RunState = {
+  pendingRequest?: string;
+  missingReceipts?: number;
   run: WorkspaceRun | null;
   submitting: boolean;
   restoring: boolean;
@@ -42,7 +46,15 @@ export const useWorkspaceRunStore = create<{
       if (before.submitting) return;
       const revision = ++requestRevision;
       patch(kind, { revision });
+      const receipt = before.pendingRequest ?? (!before.run ? rememberedReceipt(kind) : undefined);
       try {
+        if (receipt) {
+          const run = await workspaceApi.getRunReceipt(receipt);
+          if (read(kind).revision !== revision) return;
+          forgetReceipt(kind, receipt);
+          patch(kind, { run, restoring: false, pendingRequest: undefined, missingReceipts: 0, error: "", startError: "" });
+          return;
+        }
         let id = before.run?.id;
         if (!id) {
           const runs = (await workspaceApi.listRuns(kind)).filter((run) =>
@@ -55,7 +67,20 @@ export const useWorkspaceRunStore = create<{
           run: run && isExternalPortfolioRun(run) ? null : run, restoring: false, error: "",
         });
       } catch (error) {
-        if (read(kind).revision === revision) patch(kind, {
+        if (read(kind).revision !== revision) return;
+        if (receipt) {
+          const misses = (before.missingReceipts ?? 0) + Number(getParsedApiError(error).status === 404);
+          if (misses >= 5) {
+            forgetReceipt(kind, receipt);
+            patch(kind, { restoring: false, pendingRequest: undefined, missingReceipts: 0, error: "",
+              startError: "尚未找到本次提交的回执，请核对运行记录后再试。" });
+          } else {
+            patch(kind, { restoring: true, pendingRequest: receipt, missingReceipts: misses,
+              error: "正在查询本次提交的回执，暂时请勿重复提交。" });
+          }
+          return;
+        }
+        patch(kind, {
           ...(getParsedApiError(error).status === 404 ? { run: null, restoring: true } : {}),
           error: "运行状态读取失败，正在自动重试；后台任务不会因此停止。",
         });
@@ -69,8 +94,19 @@ export const useWorkspaceRunStore = create<{
       try {
         const run = await submit();
         if (read(kind).revision === revision) patch(kind, { run, submitting: false });
-      } catch {
+      } catch (error) {
         if (read(kind).revision !== revision) return;
+        if (error instanceof UnconfirmedRun) {
+          rememberReceipt(kind, error.requestId);
+          patch(kind, { submitting: false, run: null, restoring: true, pendingRequest: error.requestId, missingReceipts: 0 });
+          await get().refresh(kind);
+          return;
+        }
+        const parsed = getParsedApiError(error);
+        if (parsed.status && parsed.status >= 400 && parsed.status < 500) {
+          patch(kind, { submitting: false, startError: parsed.message || failureMessage });
+          return;
+        }
         // A lost HTTP response does not prove the backend rejected the run.
         // Reconcile with the ledger before allowing another submission.
         patch(kind, { submitting: false, run: null, restoring: true, startError: failureMessage });

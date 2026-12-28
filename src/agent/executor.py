@@ -59,6 +59,12 @@ class AgentResult:
     backend: str = ""
     error_code: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None
+    assistant_message_id: Optional[int] = None
+    requested_model: Optional[str] = None
+    route: Optional[str] = None
+    account_type: Optional[str] = None
+    isolation_verified: Optional[bool] = None
+    model_source: Optional[str] = None
 
 
 # ============================================================
@@ -583,6 +589,14 @@ def prepare_agent_chat(
     stock_code = (effective_context or {}).get("stock_code", "")
     if use_runtime_prompt:
         prompt_template = RUNTIME_CHAT_SYSTEM_PROMPT
+    elif use_codex_prompt and ((effective_context or {}).get("capability_manifest") or {}).get("toolIds") == []:
+        prompt_template = (
+            "你是{market_role}投资分析助理。本轮没有工具权限，仅依据已提供的结果与证据回答。"
+            "不联网、不调用工具、不重算已有研究结果、不改变候选和分数。"
+            "对于用户给出完整数字的假设或合成示例，可以按要求做四则运算。"
+            "不得据此推测真实持仓或执行交易。区分事实与判断，指出时点与数据缺口。"
+            "\n{skills_section}\n{language_section}"
+        )
     elif use_codex_prompt:
         prompt_template = CODEX_CHAT_SYSTEM_PROMPT
     elif use_legacy_default_prompt:
@@ -599,6 +613,12 @@ def prepare_agent_chat(
     if (effective_context or {}).get("strategy_authoring_prompt"):
         system_prompt += "\n" + effective_context["strategy_authoring_prompt"]
     workflow_tools = set(((effective_context or {}).get("capability_manifest") or {}).get("toolIds") or [])
+    if use_codex_prompt and "get_portfolio_snapshot" in workflow_tools:
+        system_prompt += (
+            "\n本轮若提供 get_portfolio_snapshot，仅能读取消息中账户编号对应的持仓和已保存收盘价。"
+            "按用户指定的截至日期查询。没有该工具时不得推测持仓，提示用户选择组合快照并指定一个账户编号。"
+            "区分报价币种与账户计价币种。价格或汇率缺失时不得推测折算结果。\n"
+        )
     system_prompt += "\n面向用户的长篇内容请先给结论，再按证据、比较、风险和下一步组织；用短段落、清晰小标题和比较表，避免重复堆叠大段文字。数值来源不足时保留文字说明，不编造图表数据。\n"
     if "build_analysis_chart" in workflow_tools or (use_codex_prompt and "capability_manifest" not in (effective_context or {})):
         system_prompt += "\n本轮可以调用 build_analysis_chart 做受限算术计算与绘图。趋势用 line、同单位比较用 bar、条件关系用 flow；用已取得的数据和明确来源，假设标记 scenario。将工具返回的 analysis-chart Markdown 原样嵌入回答，图后解释结论和局限。只在有助理解时绘图，不将观点转换为虚构概率或分数。每份回答通常 1–3 张图。\n"
@@ -636,10 +656,21 @@ def prepare_agent_chat(
             context_parts.append(f"数据快照时间: {effective_context['data_snapshot_as_of']}")
         capability_manifest = effective_context.get("capability_manifest")
         if isinstance(capability_manifest, dict):
-            context_parts.append(
-                "本次任务能力绑定（只表示获准使用，实际可用性以运行时工具发现为准）: "
-                + json.dumps(capability_manifest, ensure_ascii=False)
+            # Local-only grants are enforced by the Codex system prompt and transport.
+            # They are not a previous user/assistant exchange.
+            policy = capability_manifest.get("runtimePolicy") or {}
+            local_codex_grant = (
+                use_codex_prompt and capability_manifest.get("toolIds") in ([], ["get_portfolio_snapshot"])
+                and not any(value for key, value in capability_manifest.items() if key not in {"toolIds", "runtimePolicy"})
+                and isinstance(policy, dict)
+                and (workflow_tools == {"get_portfolio_snapshot"} or
+                     (not policy.get("gatewayToolIds") and not policy.get("runtimeToolIds")))
             )
+            if not local_codex_grant:
+                context_parts.append(
+                    "本次任务能力绑定（只表示获准使用，实际可用性以运行时工具发现为准）: "
+                    + json.dumps(capability_manifest, ensure_ascii=False)
+                )
         if effective_context.get("previous_price"):
             context_parts.append(f"上次分析价格: {effective_context['previous_price']}")
         if effective_context.get("previous_change_pct"):

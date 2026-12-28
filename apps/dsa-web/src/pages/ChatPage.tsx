@@ -1,3 +1,4 @@
+import OwnerOverview from '../components/portfolio/OwnerOverview';
 import { uiLocale } from '../utils/uiLanguage';
 import { useUiLiteral } from '../hooks/useUiLiteral';
 import { UiLiteral } from '../components/i18n/UiLiteral';
@@ -16,7 +17,7 @@ import apiClient from '../api';
 import { useAuth } from '../contexts/AuthContext';
 import { ApiErrorAlert, Badge, Button, ConfirmDialog, Drawer, EmptyState, InlineAlert, ScrollArea, Tooltip } from '../components/common';
 import { createParsedApiError, getParsedApiError } from '../api/error';
-import type { AgentStatusResponse, SkillInfo } from '../api/agent';
+import type { AgentModel, AgentStatusResponse, SkillInfo } from '../api/agent';
 import { DashboardStateBlock } from '../components/dashboard';
 import {
   useAgentChatStore,
@@ -40,6 +41,8 @@ import { findMatchingStockCode, includesStockCode, normalizeStockCode } from '..
 import { useStockIndex } from '../hooks/useStockIndex';
 import type { StockIndexItem } from '../types/stockIndex';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
+import { ChatReview } from '../components/agent/ChatReview';
+import { ReviewOutcomes, SubscriptionReview } from '../components/agent/SubscriptionReview';
 import { StrategyMessageBlock } from '../components/agent/StrategyMessageBlock';
 import StrategyAuthoringPanel from '../components/agent/StrategyAuthoringPanel';
 import type { StrategyDraftState } from '../api/strategyDrafts';
@@ -132,6 +135,21 @@ type ActiveStockResolution = {
   useForCurrentSend: boolean;
 };
 
+function mentionsStockName(message: string, term: string): boolean {
+  // Latin aliases must be whole words. For example, NVE occurs in both
+  // "investments" and "fx_unverified". Chinese names can adjoin other text.
+  const name = term.toLocaleLowerCase();
+  let index = message.indexOf(name);
+  if (index < 0 || /[\u3400-\u9fff]/.test(name)) return index >= 0;
+  while (index >= 0) {
+    if (!/\w/.test(message.charAt(index - 1)) && !/\w/.test(message.charAt(index + name.length))) {
+      return true;
+    }
+    index = message.indexOf(name, index + 1);
+  }
+  return false;
+}
+
 const resolveUniqueStockNameContext = (
   message: string,
   index: StockIndexItem[],
@@ -146,7 +164,7 @@ const resolveUniqueStockNameContext = (
       .map((term) => term?.trim())
       .filter((term): term is string => Boolean(term))
       .filter((term) => /[\u3400-\u9fff]/.test(term) ? term.length >= 2 : term.length >= 3);
-    if (!terms.some((term) => normalizedMessage.includes(term.toLocaleLowerCase()))) {
+    if (!terms.some((term) => mentionsStockName(normalizedMessage, term))) {
       continue;
     }
     const stockCode = normalizeStockCode(item.canonicalCode);
@@ -318,6 +336,10 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
   const [agentStatus, setAgentStatus] = useState<AgentStatusResponse | null>(null);
   const [agentStatusError, setAgentStatusError] = useState<string | null>(null);
   const [agentStatusChecking, setAgentStatusChecking] = useState(true);
+  const [codexModels, setCodexModels] = useState<AgentModel[]>([]);
+  const [codexModel, setCodexModel] = useState('');
+  const [reviewChoice, setReviewChoice] = useState<{ session: string; model: string; value: string }>();
+  const [modelListFailed, setModelListFailed] = useState(false);
   const [modelRechecked, setModelRechecked] = useState(false);
   const [runElapsedSeconds, setRunElapsedSeconds] = useState(0);
   const runtimeOwnsStockContext = agentStatus?.backend === 'codex_app_server' || agentStatus?.backend === 'external_runtime';
@@ -660,15 +682,31 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
     };
   }, [capabilitySessionKey]);
 
-  const loadAgentStatus = useCallback(async () => {
+  const loadAgentStatus = useCallback(async (refresh = false) => {
     const requestId = agentStatusRequestIdRef.current + 1;
     agentStatusRequestIdRef.current = requestId;
     setAgentStatusChecking(true);
     try {
-      const status = await agentApi.getStatus();
+      const status = await agentApi.getStatus(refresh);
       if (!isMountedRef.current || agentStatusRequestIdRef.current !== requestId) return;
       setAgentStatus(status);
       setAgentStatusError(null);
+      setModelListFailed(false);
+      if (status.backend === 'codex_app_server' && status.available && status.modelCount) {
+        try {
+          const models = (await agentApi.getModels()).filter((item) => item.provider === status.backend);
+          if (!isMountedRef.current || agentStatusRequestIdRef.current !== requestId) return;
+          setCodexModels(models);
+          setModelListFailed(!models.length);
+        } catch {
+          if (!isMountedRef.current || agentStatusRequestIdRef.current !== requestId) return;
+          setCodexModels([]);
+          setModelListFailed(true);
+        }
+      } else {
+        setCodexModels([]);
+        if (status.backend !== 'codex_app_server') setCodexModel('');
+      }
     } catch (error: unknown) {
       if (!isMountedRef.current || agentStatusRequestIdRef.current !== requestId) return;
       setAgentStatus(null);
@@ -781,17 +819,33 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
   const selectedSkillIdSet = new Set(selectedSkillIds);
   const skillLimitReached = selectedSkillIds.length >= MAX_SELECTED_SKILLS;
   const agentConfirmedUnavailable = Boolean(agentStatus && !agentStatus.available);
-  const agentAvailable = Boolean(agentStatus?.available) && !agentStatusChecking;
+  const codexSelectionInvalid = agentStatus?.backend === 'codex_app_server' && Boolean(codexModel)
+    && !expertChat.enabled && !codexModels.some((item) => item.model === codexModel);
+  const canPlan = !messages.length && !authoringActive && !expertChat.enabled && !!codexModel &&
+    !codexSelectionInvalid && agentStatus?.backend === 'codex_app_server' && agentStatus.available &&
+    agentStatus.route === 'chatgpt_subscription' && agentStatus.accountType === 'chatgpt' && agentStatus.isolationVerified;
+  const reviewMode = canPlan && reviewChoice?.session === sessionId && reviewChoice.model === codexModel
+    ? reviewChoice.value : 'off';
+  const reviewer = reviewMode.startsWith('codex:') ? reviewMode.slice(6) : '';
+  const missingReviewer = !!reviewer && !codexModels.some(item => item.model === reviewer);
+  const agentAvailable = Boolean(agentStatus?.available) && !agentStatusChecking && !codexSelectionInvalid && !missingReviewer;
   const needsModel = agentConfirmedUnavailable && agentStatus?.message === 'no_agent_primary';
   const showSetup = needsModel && !messages.length && !loading && !expertChat.running && !input.trim();
   const configureModel = () => navigate('/settings?tab=model&setup=channels');
-  const agentUnavailableMessage = agentStatus?.errorCode === 'agent_mode_disabled'
+  const codexError = agentStatus?.backend === 'codex_app_server' ? ({
+    login_required: localize('请在运行 AIStock 的电脑上使用 ChatGPT 账号登录 Codex，再重新检查。', 'Sign into Codex with ChatGPT on the AIStock host, then check again.'),
+    subscription_required: localize('无法确认 ChatGPT 订阅通道。已停止调用，不会改用 API。', 'ChatGPT subscription routing is unverified. API fallback is off.'),
+    model_unavailable: localize('当前模型不可用，请刷新模型列表。', 'Model unavailable. Refresh the model list.'),
+    capability_unsupported: localize('当前环境不支持本机 Codex，或无法确认只读隔离。', 'This host does not support isolated Codex sessions.'),
+    protocol_error: localize('Codex 启动或协议检查失败，请在主机上检查运行权限和版本。', 'Codex startup failed. Check permissions and version on the host.'),
+  } as Record<string, string>)[agentStatus.errorCode || ''] : undefined;
+  const agentUnavailableMessage = codexError || (agentStatus?.errorCode === 'agent_mode_disabled'
     ? t('chat.agentModeDisabled')
     : agentStatus?.errorCode === 'platform_unsupported'
       ? t('chat.agentPlatformUnsupported')
       : agentStatus?.backend === 'codex_app_server'
         ? t('chat.codexUnavailableMessage')
-        : t('chat.defaultUnavailableMessage');
+        : t('chat.defaultUnavailableMessage'));
   const agentUnavailableError = agentConfirmedUnavailable
     ? createParsedApiError({
         title: t('chat.agentBackendUnavailableTitle'),
@@ -865,9 +919,13 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
       })
       .catch((error) => {
         console.error('Failed to delete chat session:', error);
+        setSendToast({ type: 'error', message: localize(
+          '无法删除会话。如果回答或复核仍在运行，请先停止或等待结束。',
+          'Could not delete the session. Stop any running answer or review, or wait for it to finish.',
+        ) });
       });
     setDeleteConfirmId(null);
-  }, [deleteConfirmId, sessionId, loadSessions, handleStartNewChat]);
+  }, [deleteConfirmId, sessionId, loadSessions, handleStartNewChat, localize]);
 
   // Handle follow-up from report page: ?stock=600519&name=贵州茅台&recordId=xxx
   useEffect(() => {
@@ -956,7 +1014,8 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
         setInput(msgText);
       }
       const requestedSkillIds = overrideSkillIds ?? selectedSkillIds;
-      const usedSkillIds = normalizeSelectedSkillIds(requestedSkillIds);
+      const planned = reviewMode !== 'off';
+      const usedSkillIds = planned ? [] : normalizeSelectedSkillIds(requestedSkillIds);
       const usedSkillNames = usedSkillIds.length > 0 ? getSkillNames(usedSkillIds) : ['通用'];
       const runtimeStockContext = runtimeOwnsStockContext
         ? overrideStockContext
@@ -987,17 +1046,22 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
 
       const payload = {
         message: msgText,
+        ...(agentStatus.backend === 'codex_app_server' && codexModel ? { model: codexModel } : {}),
         session_id: sessionId,
         skills: usedSkillIds,
         capabilities: {
           skillIds: usedSkillIds,
-          toolIds: capabilityPreview.toolIds,
-          mcpIds: capabilityPreview.mcpIds,
-          dataSourceIds: capabilityPreview.dataSourceIds,
+          toolIds: planned ? [] : capabilityPreview.toolIds,
+          mcpIds: planned ? [] : capabilityPreview.mcpIds,
+          dataSourceIds: planned ? [] : capabilityPreview.dataSourceIds,
           expertIds: [],
           expertTeamIds: [],
         },
-        context: language !== 'zh' ? { ...contextForSend, report_language: language } : contextForSend ?? undefined,
+        context: planned ? undefined : language !== 'zh' ? { ...contextForSend, report_language: language } : contextForSend ?? undefined,
+        ...(planned ? { automatic_review: reviewMode === 'claude_code'
+          ? { focus: 'counterexample' as const, claude_code: true as const }
+          : { focus: 'counterexample' as const, ...(reviewer ? { codex_model: reviewer } : {}) },
+        } : {}),
       };
       if (expertChat.enabled && !authoringActive) {
         const source = followUpContextRef.current?.previous_analysis_summary;
@@ -1012,6 +1076,9 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
         }, sourceRunId);
         return;
       }
+      // Consent covers one submission, even when a preflight rejects it or
+      // the user stops before the first SSE event. Keep the draft until accepted.
+      setReviewChoice(undefined);
       await startStream(payload, {
         skillNames: usedSkillNames,
         skillName: usedSkillNames.join('、'),
@@ -1029,7 +1096,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
         },
       });
     },
-    [activeStockContext, authoringActive, agentAvailable, agentStatus, capabilityPreview, expertChat, getSkillNames, input, language, loading, normalizeSelectedSkillIds, requestScrollToBottom, runtimeOwnsStockContext, selectedSkillIds, sessionId, startStream, stockIndex],
+    [activeStockContext, authoringActive, agentAvailable, agentStatus, capabilityPreview, codexModel, expertChat, getSkillNames, input, language, loading, normalizeSelectedSkillIds, requestScrollToBottom, reviewMode, reviewer, runtimeOwnsStockContext, selectedSkillIds, sessionId, startStream, stockIndex],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1349,6 +1416,12 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
               hasConversation={messages.length > 0}
               isRunning={loading || expertChat.pending}
             />
+            {agentStatus?.backend === 'codex_app_server' && capabilityPreview.toolIds.includes('get_portfolio_snapshot') && (
+              <p role="status" className="mb-2 text-xs leading-5 text-secondary-text">
+                {localize('在问题中写明一个账户编号，例如「账户 #1」。Codex 可读取该账户的持仓和已保存的收盘价。编号见持仓管理。',
+                  'Specify one account in your message, e.g. “Account #1”. Codex can read its positions and saved closes. Find the number in Holdings.')}
+              </p>
+            )}
             <AgentCapabilityPanel
               skills={skills}
               selectedSkillIds={selectedSkillIds}
@@ -1526,7 +1599,33 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
               ) : null}
             </div>
           </div>
-          {agentStatus?.backend === 'codex_app_server' ? (
+          {agentStatus?.backend === 'codex_app_server' && agentStatus.isolationVerified === true ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2 text-xs">
+              <span className="font-medium text-foreground">Codex</span>
+              {agentStatus.route === 'chatgpt_subscription' && (
+                <span className="text-muted-text">{localize('ChatGPT 订阅 · 只读隔离', 'ChatGPT subscription · Read only')}</span>
+              )}
+              {!expertChat.enabled && (
+                <select className="min-w-0 max-w-full rounded-md border border-border bg-background px-2 py-1 text-foreground"
+                  aria-label={localize('选择 Codex 模型', 'Choose Codex model')}
+                  value={codexModel} disabled={loading || agentStatusChecking}
+                  onChange={(e) => { setReviewChoice(undefined); setCodexModel(e.target.value); }}>
+                  <option value="">{localize('使用 Codex 默认模型', 'Codex default model')}</option>
+                  {codexSelectionInvalid && <option value={codexModel} disabled>{codexModel}</option>}
+                  {codexModels.map(({ model }) => <option key={model} value={model}>{model}</option>)}
+                </select>
+              )}
+              <button type="button" className="text-primary hover:underline" disabled={loading || agentStatusChecking}
+                onClick={() => void loadAgentStatus(true)}>{localize('刷新连接', 'Refresh connection')}</button>
+              {canPlan && !loading && <SubscriptionReview key={sessionId + ':' + codexModel} value={reviewMode} disabled={agentStatusChecking}
+                models={codexModels.filter(item => item.model !== codexModel)}
+                onChange={value => setReviewChoice({ session: sessionId, model: codexModel, value })} />}
+              {missingReviewer && <span role="alert">{localize('复核模型已不可用，请重新选择。', 'Reviewer unavailable. Select again.')}</span>}
+              {(modelListFailed || codexSelectionInvalid) && (
+                <span role="alert" className="text-warning">{localize('未能确认模型，请刷新或选择默认模型。', 'Model unconfirmed. Refresh or choose the default.')}</span>
+              )}
+            </div>
+          ) : agentStatus?.backend === 'codex_app_server' ? (
             <InlineAlert
               variant="warning"
               title={t('chat.codexLimitedTitle')}
@@ -1572,10 +1671,13 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                   {uiLiteral('尚未配置默认模型。添加模型渠道，测试连接并保存后，即可在这里提问。')}
                 </p>
                 <div className="mt-5 flex flex-wrap items-center gap-3">
+                  {role !== 'member' && <Button variant="secondary" onClick={() => navigate('/settings?tab=agent')}>
+                    {localize('接入本机 Codex', 'Connect local Codex')}
+                  </Button>}
                   <Button variant="primary" onClick={configureModel}>{uiLiteral('配置模型')}</Button>
                   <Button variant="secondary" disabled={agentStatusChecking} onClick={() => {
                     setModelRechecked(true);
-                    void loadAgentStatus();
+                    void loadAgentStatus(true);
                   }}>
                     {agentStatusChecking ? t('chat.statusCheckingTitle') : t('chat.recheckAgentStatus')}
                   </Button>
@@ -1585,6 +1687,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                     {agentStatusChecking ? t('chat.statusCheckingTitle') : uiLiteral('重新检查后仍未找到默认模型。请确认已保存模型配置。')}
                   </p>
                 )}
+                {workspace === 'general' && !authoringActive && <OwnerOverview />}
                 <div className="mt-7 border-t border-border pt-5">
                   <p className="mb-3 text-sm leading-6 text-secondary-text">
                     {uiLiteral('先用示例数据体验研究报告和专家讨论，无需配置模型。')}
@@ -1614,7 +1717,8 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                     </svg>
                   )}
                   action={(
-                    <div className="flex max-w-xl flex-col items-center gap-3">
+                    <div className="flex w-full min-w-0 max-w-xl flex-col items-center gap-3">
+                      {workspace === 'general' && !authoringActive && <OwnerOverview />}
                       {workspace === 'general' && showingPersonalizedQuickQuestions ? (
                         <p className="text-xs font-medium text-muted-text">{localize('根据你最近关注的股票生成', 'Based on stocks you recently researched')}</p>
                       ) : null}
@@ -1673,6 +1777,17 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                           </svg>
                           {skillLabel}
                         </Badge> : null}
+                        {msg.backend === 'codex_app_server' && msg.route && (
+                          <span className="self-center break-all text-xs text-muted-text">
+                            {msg.requestedModel && msg.requestedModel !== msg.model
+                              ? localize('申请 ' + msg.requestedModel + ' · ', 'Requested ' + msg.requestedModel + ' · ') : ''}
+                            {msg.modelSource === 'thread' && msg.model
+                              ? localize('会话模型 ' + msg.model, 'Session model ' + msg.model)
+                              : msg.model ? localize('实际 ' + msg.model, 'Used ' + msg.model) : localize('实际模型未确认', 'Unconfirmed model')}
+                            {msg.route === 'chatgpt_subscription' && msg.isolationVerified
+                              ? localize(' · 订阅通道 · 只读', ' · Subscription · Read only') : ''}
+                          </span>
+                        )}
                         {msg.backend && msg.backend !== 'external_runtime' ? (
                           <Badge variant={msg.backend === 'codex_app_server' ? 'warning' : 'history'} size="sm">
                             {t(msg.backend === 'codex_app_server'
@@ -1689,7 +1804,15 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                       renderThinkingDetails(msg.thinkingSteps)}
                     {msg.role === 'assistant' ? (
                       <div className="relative">
-                        <div className="mb-3 flex justify-end gap-2">
+                        <div className="mb-3 flex flex-wrap justify-end gap-2">
+                          {msg.automaticReviews?.length ? <ReviewOutcomes rows={msg.automaticReviews} /> : null}
+                          {msg.reviewCheckFailed && <span className="text-xs text-warning">
+                            {localize('协作检查未完成，请查看第二意见记录。', 'Checks incomplete. See review history.')}
+                          </span>}
+                          {/^[1-9]\d*$/.test(msg.id) && !authoringActive && (
+                            <ChatReview sessionId={sessionId} messageId={msg.id} content={msg.content}
+                              model={msg.model || ''} models={codexModels} status={agentStatus} />
+                          )}
                           <button
                             type="button"
                             onClick={() => copyMessageToClipboard(msg.id, msg.content)}
@@ -1817,7 +1940,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                     actionLabel={needsModel ? uiLiteral('配置模型') : t('chat.openAgentSettings')}
                     onAction={needsModel ? configureModel : () => navigate('/settings?category=agent')}
                   />
-                  <Button variant="secondary" size="sm" onClick={() => void loadAgentStatus()}>
+                  <Button variant="secondary" size="sm" onClick={() => void loadAgentStatus(true)}>
                     {t('chat.recheckAgentStatus')}
                   </Button>
                 </div>
@@ -1828,7 +1951,7 @@ const ChatPage: React.FC<{ workspace?: AgentWorkspaceMode; defaultDiscussion?: b
                   title={t('chat.statusUnavailableTitle')}
                   message={t('chat.statusUnavailableMessage')}
                   action={(
-                    <Button variant="secondary" size="sm" onClick={() => void loadAgentStatus()}>
+                    <Button variant="secondary" size="sm" onClick={() => void loadAgentStatus(true)}>
                       {t('chat.recheckAgentStatus')}
                     </Button>
                   )}

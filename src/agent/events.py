@@ -263,7 +263,7 @@ class EventMonitor:
     def _fetch_realtime_quote(self, stock_code: str) -> Any:
         from data_provider import DataFetcherManager
 
-        return DataFetcherManager().get_realtime_quote(stock_code)
+        return DataFetcherManager().get_realtime_quote(stock_code, prefer_verified=True)
 
     async def _get_realtime_quote(self, stock_code: str) -> Any:
         return await asyncio.to_thread(self._fetch_realtime_quote, stock_code)

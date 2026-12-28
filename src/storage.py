@@ -537,6 +537,36 @@ class BacktestSummary(Base):
     )
 
 
+class PortfolioDailyPlan(Base):
+    __tablename__ = "portfolio_daily_plans"
+    account_id = Column(Integer, ForeignKey("portfolio_accounts.id"), primary_key=True)
+    enabled = Column(Boolean, nullable=False)
+    notify = Column(Boolean, nullable=False)
+    run_at = Column(String(5), nullable=False)
+    revision = Column(Integer, nullable=False)
+
+
+class PortfolioDailyBrief(Base):
+    """One immutable scheduled account snapshot per local calendar date."""
+    __tablename__ = "portfolio_daily_briefs"
+    account_id = Column(Integer, ForeignKey("portfolio_accounts.id"), primary_key=True)
+    report_date = Column(Date, primary_key=True)
+    plan_revision = Column(Integer, nullable=False)
+    content_json = Column(Text, nullable=False)
+    delivery = Column(String(24), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+
+
+class PortfolioTradeDraft(Base):
+    """Parsed fields only. Never persist the user's raw conversation."""
+    __tablename__ = "portfolio_trade_drafts"
+    id = Column(String(32), primary_key=True)
+    account_id = Column(Integer, ForeignKey("portfolio_accounts.id"), nullable=False)
+    payload_json = Column(Text, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    trade_id = Column(Integer)
+
+
 class PortfolioAccount(Base):
     """Portfolio account metadata."""
 
@@ -747,6 +777,19 @@ class ConversationMessage(Base):
     role = Column(String(20), nullable=False)  # user, assistant, system
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.now, index=True)
+
+
+class CodexChatReceipt(Base):
+    """Confirmed native subscription metadata for display, never prompt context."""
+
+    __tablename__ = "codex_chat_receipts"
+
+    message_id = Column(Integer, primary_key=True)
+    session_id = Column(String(100), nullable=False, index=True)
+    requested_model = Column(String(96))
+    model = Column(String(96), nullable=False)
+    model_source = Column(String(12), nullable=False)
+    tool_count = Column(Integer, nullable=False)
 
 
 class ConversationSessionState(Base):
@@ -1065,6 +1108,47 @@ _LLM_PROMPT_CACHE_TELEMETRY_COLUMNS = {
 }
 
 
+class InboxDeviceRecord(Base):
+    """One pending invite or paired read-only client, with no bearer secrets at rest."""
+
+    __tablename__ = "inbox_devices"
+    id = Column(String(36), primary_key=True)
+    name = Column(String(48), nullable=False)
+    invite_digest = Column(String(64), nullable=True, unique=True)
+    token_digest = Column(String(64), nullable=True, unique=True)
+    include_symbol = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, nullable=False)
+    paired_at = Column(DateTime)
+    expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime)
+    first_message_id = Column(Integer, nullable=False, default=0)
+
+
+class AgentReviewClaim(Base):
+    """One-way replay guards for authorized automatic turns, including across restarts."""
+
+    __tablename__ = "agent_review_claims"
+
+    request_hash = Column(String(64), primary_key=True)
+    session_hash = Column(String(64), nullable=False, unique=True)
+
+
+class AgentReviewRecord(Base):
+    """One user-authorized review of a frozen excerpt, with an immutable parent."""
+
+    __tablename__ = "agent_reviews"
+
+    request_id = Column(String(64), primary_key=True)
+    session_id = Column(String(100), index=True, nullable=False)
+    message_id = Column(Integer, nullable=False)
+    target = Column(String(24), nullable=False)
+    evidence = Column(Text, nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    state = Column(String(24), nullable=False)
+    receipt = Column(Text)
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+
+
 class AlertRuleRecord(Base):
     """Persisted alert rule managed through the Alert API."""
 
@@ -1087,6 +1171,59 @@ class AlertRuleRecord(Base):
     __table_args__ = (
         Index('ix_alert_rule_type_target', 'alert_type', 'target'),
     )
+
+
+class AlertMessageRecord(Base):
+    """One visible inbox message per permitted notification round."""
+    __tablename__ = "alert_messages"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trigger_id = Column(Integer, nullable=False, index=True)
+    rule_id = Column(Integer, nullable=False, index=True)
+    revision = Column(DateTime, nullable=False)
+    target = Column(String(64), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    read_at = Column(DateTime)
+    position_revision = Column(String(64))
+
+
+class AlertDeliveryRecord(Base):
+    """Claimed before external I/O, never requeue an uncertain send implicitly."""
+    __tablename__ = "alert_deliveries"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    message_id = Column(Integer, ForeignKey("alert_messages.id"), nullable=False, index=True)
+    channel = Column(String(32), nullable=False)
+    binding = Column(String(64), nullable=False)
+    state = Column(String(20), nullable=False, index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, nullable=False)
+    error = Column(String(64))
+    __table_args__ = (UniqueConstraint("message_id", "channel"),)
+
+
+class AlertCoverageRecord(Base):
+    """Worker receipts and bounded coverage history, stored in the workspace database."""
+    __tablename__ = "alert_coverage"
+    rule_id = Column(Integer, primary_key=True)
+    target = Column(String(64), primary_key=True)
+    revision = Column(DateTime, nullable=False)
+    checked_at = Column(DateTime, nullable=False)
+    interrupted_at = Column(DateTime)
+    interruption = Column(String(16))
+    windows = Column(Text, nullable=False, default="[]")
+
+
+class AlertObservationRecord(Base):
+    """Last verified quote for one rule revision and, if bound, one holding."""
+
+    __tablename__ = "alert_observations"
+    rule_id = Column(Integer, primary_key=True)
+    target = Column(String(64), primary_key=True)
+    revision = Column(DateTime, nullable=False)
+    position_revision = Column(String(64))
+    observed_at = Column(DateTime, nullable=False)
+    price = Column(Float)
 
 
 class AlertTriggerRecord(Base):
@@ -1461,6 +1598,19 @@ class WorkspaceTaskRecord(Base):
     archived_at = Column(DateTime, index=True)
     created_at = Column(DateTime, default=utc_naive_now, nullable=False, index=True)
     updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now, nullable=False, index=True)
+
+
+class WorkspaceRunReceiptRecord(Base):
+    """One durable acknowledgement per workspace and client submission."""
+    __tablename__ = 'workspace_run_receipts'
+
+    request_id = Column(String(64), primary_key=True)
+    task_id = Column(String(64), nullable=False, index=True)
+    task_version = Column(Integer, nullable=False)
+    trigger_type = Column(String(24), nullable=False)
+    requested_model = Column(String(96))
+    run_id = Column(String(64), nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_naive_now, nullable=False)
 
 
 class WorkspaceRunRecord(Base):
@@ -2542,6 +2692,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_strategy_product_history_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_strategy_definition_schema()
+            self._ensure_alert_observation_revision()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
@@ -3078,6 +3229,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     index_columns.append(column_name)
                 unique_indexes.append(index_columns)
             return unique_indexes
+
+    def _ensure_alert_observation_revision(self) -> None:
+        """Existing account-bound baselines must be observed again after upgrade."""
+        if not self._is_sqlite_engine:
+            return
+        columns = inspect(self._engine).get_columns(AlertObservationRecord.__tablename__)
+        if any(column["name"] == "position_revision" for column in columns):
+            return
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql("ALTER TABLE alert_observations ADD COLUMN position_revision VARCHAR(64)")
+        except OperationalError as exc:
+            if not self._is_sqlite_duplicate_column_error(exc, "position_revision"):
+                raise
 
     def _ensure_llm_usage_telemetry_columns(self) -> None:
         """Add nullable P0a usage telemetry columns to existing SQLite DBs."""
@@ -4717,7 +4882,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         digest = hashlib.md5(raw_key.encode("utf-8")).hexdigest()
         return f"no-url:{code}:{digest}"
 
-    def save_conversation_message(self, session_id: str, role: str, content: str) -> int:
+    def save_conversation_message(self, session_id: str, role: str, content: str,
+                                  *, codex_receipt: Optional[Dict[str, Any]] = None) -> int:
         """
         保存 Agent 对话消息
         """
@@ -4730,6 +4896,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             session.add(msg)
             session.flush()
             message_id = int(msg.id)
+            if role == "assistant" and codex_receipt:
+                session.add(CodexChatReceipt(message_id=message_id, session_id=session_id, **codex_receipt))
         from src.services.user_activity_service import record_message
         record_message(session_id, role, content)
         return message_id
@@ -5104,22 +5272,48 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """
         获取单个会话的完整消息列表（用于前端恢复历史）
         """
+        from src.services.review_receipts import read_review
+
         with self.session_scope() as session:
             stmt = (
-                select(ConversationMessage)
+                select(ConversationMessage, CodexChatReceipt)
+                .outerjoin(CodexChatReceipt, and_(
+                    CodexChatReceipt.message_id == ConversationMessage.id,
+                    CodexChatReceipt.session_id == ConversationMessage.session_id,
+                ))
                 .where(ConversationMessage.session_id == session_id)
-                .order_by(ConversationMessage.created_at)
+                .order_by(ConversationMessage.created_at, ConversationMessage.id)
                 .limit(limit)
             )
-            messages = session.execute(stmt).scalars().all()
+            messages = session.execute(stmt).all()
+            reviews: Dict[int, List[Dict[str, Any]]] = {}
+            parents = {msg.id: (msg, receipt) for msg, receipt in messages if msg.role == "assistant"}
+            if parents:
+                rows = session.scalars(select(AgentReviewRecord).where(
+                    AgentReviewRecord.session_id == session_id, AgentReviewRecord.message_id.in_(list(parents)),
+                    AgentReviewRecord.target.in_(("claude_code", "workbuddy", "codex_auto")),
+                ).order_by(AgentReviewRecord.created_at))
+                for row in rows:
+                    state, receipt = read_review(row, *parents[row.message_id])
+                    reviews.setdefault(row.message_id, []).append({
+                        "target": row.target, "state": state,
+                        "error_code": receipt.get("error_code"),
+                    })
             return [
                 {
                     "id": str(msg.id),
+                    **({"automatic_reviews": reviews[msg.id]} if msg.id in reviews else {}),
                     "role": msg.role,
                     "content": msg.content,
                     "created_at": msg.created_at.isoformat() if msg.created_at else None,
+                    **({"receipt": {
+                        "backend": "codex_app_server", "route": "chatgpt_subscription",
+                        "isolation_verified": True, "model": receipt.model,
+                        "requested_model": receipt.requested_model, "model_source": receipt.model_source,
+                        "tool_count": receipt.tool_count,
+                    }} if receipt else {}),
                 }
-                for msg in messages
+                for msg, receipt in messages
             ]
 
     def delete_conversation_session(self, session_id: str) -> int:
@@ -5130,6 +5324,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             删除的消息数
         """
         with self.session_scope() as session:
+            session.execute(delete(AgentReviewRecord).where(AgentReviewRecord.session_id == session_id))
+            session.execute(delete(CodexChatReceipt).where(CodexChatReceipt.session_id == session_id))
             session.execute(
                 delete(AssistantStrategyDraftRecord).where(
                     AssistantStrategyDraftRecord.session_id == session_id

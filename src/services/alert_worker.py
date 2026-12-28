@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from src.agent.events import (
@@ -61,6 +61,7 @@ class RuntimeAlertRule:
     effective_target: Optional[str] = None
     display_target: Optional[str] = None
     notification_policy: Optional[Dict[str, Any]] = None
+    revision: Optional[datetime] = None
 
 
 @dataclass
@@ -74,6 +75,8 @@ class DBCooldownDecision:
 class TriggerWriteResult:
     trigger_id: Optional[int] = None
     created: bool = False
+    message_id: Optional[int] = None
+    superseded: bool = False
 
 
 class AlertWorker:
@@ -134,6 +137,12 @@ class AlertWorker:
             logger.debug("[AlertWorker] Event monitor disabled; skipping")
             return stats
 
+        from src.services import alert_delivery
+
+        try:
+            alert_delivery.recover(self)
+        except Exception:
+            logger.exception("Unable to reconcile pending alert deliveries")
         self._prune_fingerprints()
         runtime_rules = self._load_runtime_rules(config)
         stats["loaded"] = len(runtime_rules)
@@ -142,12 +151,21 @@ class AlertWorker:
             return stats
 
         monitor = EventMonitor()
+        from src.services.alert_coverage import CoverageBatch
+
+        coverage = CoverageBatch(config)
         daily_cache: Dict[Any, Any] = {}
         self._analysis_visibility_cache = {}
         for runtime_rule in runtime_rules:
             stats["evaluated"] += 1
             try:
                 result = asyncio.run(self.service._evaluate_rule(runtime_rule.rule, monitor, daily_cache=daily_cache))
+                if runtime_rule.source == "db":
+                    from src.services.alert_observation import prepare_observation
+
+                    result = prepare_observation(
+                        self.service, runtime_rule, result, self._effective_target(runtime_rule), config,
+                    )
             except Exception as exc:
                 result = {
                     "rule_id": self.service._runtime_rule_id(runtime_rule.rule),
@@ -162,10 +180,16 @@ class AlertWorker:
                 }
 
             record_status = result.get("record_status")
+            if runtime_rule.source == "db" and isinstance(runtime_rule.rule, (PriceAlert, PriceChangeAlert)):
+                coverage.observe(self.service._runtime_rule_id(runtime_rule.rule), self._effective_target(runtime_rule),
+                                 runtime_rule.revision, record_status)
             if record_status == "triggered":
                 self._attach_decision_signal_summary_safely(runtime_rule, result)
             if record_status in WRITABLE_TRIGGER_STATUSES:
                 trigger_write = self._record_trigger_safely(runtime_rule, result, record_status)
+                if trigger_write.superseded:
+                    stats["skipped"] += 1
+                    continue
                 trigger_id = trigger_write.trigger_id
                 if trigger_write.created:
                     stats["recorded"] += 1
@@ -177,15 +201,28 @@ class AlertWorker:
             if record_status == "triggered":
                 stats["triggered"] += 1
                 if runtime_rule.source == "db":
+                    if trigger_id is None:
+                        stats["failed"] += 1
+                        continue
                     cooldown_decision = self._check_db_cooldown(runtime_rule, trigger_id)
                     if cooldown_decision.suppressed:
                         stats["cooldown_suppressed"] += 1
                         stats["notification_attempts"] += 1
                         continue
-                    dispatch = self._send_notification_safely(runtime_rule, result)
-                    stats["notification_attempts"] += self._record_notification_attempts_safely(trigger_id, dispatch)
-                    if self._dispatch_has_real_channel_success(dispatch):
-                        self._upsert_db_cooldown_safely(runtime_rule, result)
+                    if trigger_write.message_id is None:
+                        stats["skipped"] += 1
+                        continue
+                    try:
+                        from src.notification import NotificationService
+                        sent, attempts = alert_delivery.deliver(
+                            self, trigger_write.message_id, self.notifier or NotificationService(),
+                        )
+                        stats["notification_attempts"] += attempts
+                    except Exception:
+                        logger.exception("Delivery interrupted for message %s", trigger_write.message_id)
+                        stats["failed"] += 1
+                        continue
+                    if sent:
                         if cooldown_decision.fallback_key:
                             self._mark_notified(
                                 cooldown_decision.fallback_key,
@@ -199,6 +236,7 @@ class AlertWorker:
                         self._mark_notified(runtime_rule.key)
                         stats["notified"] += 1
 
+        coverage.save(self.service.db)
         return stats
 
     def _load_runtime_rules(self, config: Any) -> List[RuntimeAlertRule]:
@@ -221,6 +259,7 @@ class AlertWorker:
                             rule=payload.rule,
                             source="db",
                             severity=row.severity,
+                            revision=row.updated_at,
                             cooldown_policy=cooldown_policy,
                             notification_policy=self.service._load_json(row.notification_policy, default=None),
                             effective_target=payload.effective_target,
@@ -308,11 +347,31 @@ class AlertWorker:
             "status": status,
             "diagnostics": self._diagnostics_for_status(status, result, runtime_rule),
         }
-        if self._should_deduplicate_trigger(runtime_rule, fields):
-            row, created = self.service.repo.create_trigger_if_absent(fields)
-        else:
-            row = self.service.repo.create_trigger(fields)
-            created = True
+        if runtime_rule.source == "db" and status == "triggered":
+            from src.notification import NotificationService
+            from src.services.alert_delivery import destinations, enqueue
+            from src.services.alert_observation import commit_observation, current_position, current_rule
+
+            requested = (runtime_rule.notification_policy or {}).get("channels")
+            routes = destinations(self.notifier or NotificationService(), requested)
+            text = self._notification_text(runtime_rule, result)
+            position = (result.get("holding_context") or {}).get("_position_revision")
+
+            def save(session):
+                if (not current_rule(session, rule_id, runtime_rule.revision)
+                        or not current_position(session, runtime_rule.notification_policy, fields["target"], position)):
+                    return TriggerWriteResult(superseded=True)
+                sample = result.get("_observation")
+                if sample and not commit_observation(session, sample):
+                    return TriggerWriteResult(superseded=True)
+                row, created = self.service.repo.add_trigger(session, fields)
+                mid = enqueue(session, runtime_rule, row, text, routes, position,
+                              self._now_datetime(), self._cooldown_seconds(runtime_rule))
+                return TriggerWriteResult(row.id, created, mid)
+
+            return self.service.db._run_write_transaction("alert_signal", save)
+        row = self.service.repo.create_trigger(fields)
+        created = True
         trigger_id = int(row.id) if row and row.id is not None else None
         return TriggerWriteResult(trigger_id=trigger_id, created=created)
 
@@ -331,15 +390,6 @@ class AlertWorker:
                 self.service._sanitize_text(str(exc) or "trigger write failed"),
             )
             return TriggerWriteResult()
-
-    @staticmethod
-    def _should_deduplicate_trigger(runtime_rule: RuntimeAlertRule, fields: Dict[str, Any]) -> bool:
-        return (
-            runtime_rule.source == "db"
-            and fields.get("status") == "triggered"
-            and fields.get("rule_id") is not None
-            and fields.get("data_timestamp") is not None
-        )
 
     @staticmethod
     def _optional_float(value: Any) -> Optional[float]:
@@ -636,10 +686,9 @@ class AlertWorker:
     def _db_cooldown_fallback_key(rule_key: str) -> str:
         return f"db_cooldown:{rule_key}"
 
-    def _send_notification(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> "NotificationDispatchResult":
-        from src.notification import NotificationBuilder, NotificationService
+    def _notification_text(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> str:
+        from src.notification import NotificationBuilder
 
-        notification_service = self.notifier or NotificationService()
         title = f"Event Alert | {self._display_target(runtime_rule)}"
         content = result.get("reason") or result.get("message") or runtime_rule.rule.description or "Alert triggered"
         diagnostics = self._diagnostics_payload(result.get("diagnostics"))
@@ -662,6 +711,14 @@ class AlertWorker:
             from src.services.alert_brief import render_price_alert_brief
 
             alert_text = render_price_alert_brief(runtime_rule, result, policy.get("language", "zh"))
+        return alert_text
+
+    def _send_notification(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> "NotificationDispatchResult":
+        from src.notification import NotificationService
+
+        notification_service = self.notifier or NotificationService()
+        alert_text = self._notification_text(runtime_rule, result)
+        policy = runtime_rule.notification_policy or {}
         kwargs = {}
         if policy.get("channels") is not None:
             from src.notification import NotificationChannel
@@ -859,31 +916,6 @@ class AlertWorker:
                 message=sanitized,
             ),
         )
-
-    def _upsert_db_cooldown_safely(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> None:
-        cooldown_seconds = self._cooldown_seconds(runtime_rule)
-        if cooldown_seconds <= 0:
-            return
-        rule_id = self.service._runtime_rule_id(runtime_rule.rule)
-        if rule_id <= 0:
-            return
-        now_dt = self._now_datetime()
-        try:
-            self.service.repo.upsert_cooldown(
-                rule_id=rule_id,
-                rule_key=runtime_rule.key,
-                target=self._effective_target(runtime_rule),
-                severity=runtime_rule.severity,
-                last_triggered_at=now_dt,
-                cooldown_until=now_dt + timedelta(seconds=cooldown_seconds),
-                reason=self.service._sanitize_text(result.get("reason") or result.get("message")),
-            )
-        except Exception as exc:
-            logger.warning(
-                "[AlertWorker] Failed to update alert cooldown for %s: %s",
-                self._display_target(runtime_rule),
-                self.service._sanitize_text(str(exc) or "cooldown write failed"),
-            )
 
     @staticmethod
     def _effective_target(runtime_rule: RuntimeAlertRule) -> str:

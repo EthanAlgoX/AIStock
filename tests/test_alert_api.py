@@ -31,6 +31,7 @@ def legacy_auth_mode(monkeypatch):
     """Retain explicit legacy/no-auth API contracts; account-mode access has separate integration tests."""
     monkeypatch.setenv('ADMIN_ACCESS_MODE', 'legacy')
 from api.app import create_app
+from tests.alert_clock import market_clock
 from src.config import Config
 from src.repositories.alert_repo import AlertRepository
 from src.services.alert_service import AlertService
@@ -50,6 +51,7 @@ class AlertApiTestCase(unittest.TestCase):
     """Alert API contract tests for P1 rule and history endpoints."""
 
     def setUp(self) -> None:
+        self.enterContext(market_clock())
         _reset_auth_globals()
         self.temp_dir = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.temp_dir.name)
@@ -393,7 +395,7 @@ class AlertApiTestCase(unittest.TestCase):
         })
 
         async def _quote(_monitor, stock_code):
-            return SimpleNamespace(price=11.0 if stock_code == "600519" else 9.0)
+            return SimpleNamespace(price=11.0 if stock_code == "600519" else 9.0, provider_timestamp="2026-05-18T10:00:00+08:00")
 
         with patch("src.agent.events.EventMonitor._get_realtime_quote", new=_quote):
             resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
@@ -417,7 +419,7 @@ class AlertApiTestCase(unittest.TestCase):
 
         async def _slow_quote(_monitor, _stock_code):
             await asyncio.sleep(0.05)
-            return SimpleNamespace(price=11.0)
+            return SimpleNamespace(price=11.0, provider_timestamp="2026-05-18T10:00:00+08:00")
 
         with patch("src.services.alert_service.DRY_RUN_TARGET_TIMEOUT_SECONDS", 0.001), patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
@@ -607,7 +609,7 @@ class AlertApiTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1800.0)),
+            new=AsyncMock(return_value=SimpleNamespace(price=1800.0, provider_timestamp="2026-05-18T10:00:00+08:00")),
         ) as quote:
             resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
 
@@ -626,7 +628,7 @@ class AlertApiTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value=SimpleNamespace(price=1700.0)),
+            new=AsyncMock(return_value=SimpleNamespace(price=1700.0, provider_timestamp="2026-05-18T10:00:00+08:00")),
         ):
             resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
 
@@ -663,7 +665,7 @@ class AlertApiTestCase(unittest.TestCase):
 
         with patch(
             "src.agent.events.EventMonitor._get_realtime_quote",
-            new=AsyncMock(return_value={"pct_chg": " -3.25% "}),
+            new=AsyncMock(return_value={"provider_timestamp": "2026-05-18T10:00:00+08:00", "pct_chg": " -3.25% "}),
         ):
             resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
 
@@ -671,6 +673,66 @@ class AlertApiTestCase(unittest.TestCase):
         payload = resp.json()
         self.assertTrue(payload["triggered"])
         self.assertEqual(payload["observed_value"], -3.25)
+
+
+
+    def test_price_cross_baseline_is_separate_from_level_and_preview(self):
+        service = AlertService(self.db)
+        for direction, before, beyond in [("above", 9, 11), ("below", 11, 9)]:
+            params = {"direction": direction, "price": 10, "trigger_mode": "cross"}
+            saved = self._create_rule({"parameters": params})
+            self.assertEqual(saved["parameters"], params)
+            rule = service.build_runtime_payloads(service.repo.get_rule(saved["id"]))[0].rule
+            with patch("src.agent.events.EventMonitor._get_realtime_quote", new_callable=AsyncMock) as fetch:
+                fetch.return_value = {"price": 10, "provider_timestamp": "2026-05-18T10:00:00+08:00"}
+                preview = self.client.post(f"/api/v1/alerts/rules/{saved['id']}/test").json()
+                self.assertFalse(preview["triggered"])
+                self.assertEqual(preview["observed_value"], 10)
+                monitor = SimpleNamespace(_get_realtime_quote=fetch)
+                result = asyncio.run(service._evaluate_price(rule, monitor))
+                for value, expected in [(None, False), (before, True), (10, False), (beyond, False)]:
+                    transition = service.evaluate_price_transition(result, rule, value)
+                    self.assertEqual(transition["triggered"], expected)
+                    self.assertEqual(transition["record_status"], "triggered" if expected else None)
+                self.assertFalse(result["triggered"])
+                fetch.return_value = {"price": beyond}
+                bad = asyncio.run(service._evaluate_price(rule, monitor))
+                self.assertEqual(service.evaluate_price_transition(bad, rule, before)["record_status"], "skipped")
+        invalid = self.client.post("/api/v1/alerts/rules", json={
+            "target_scope": "single_symbol", "target": "600519", "alert_type": "price_cross",
+            "parameters": {"price": 10, "trigger_mode": "bad"},
+        })
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_price_and_change_reject_unverifiable_source_time(self):
+        payloads = [
+            {"alert_type": "price_change_percent", "parameters": {"direction": "up", "change_pct": 2.5}},
+            {"alert_type": "price_cross", "parameters": {"direction": "above", "price": 9}},
+        ]
+        good = {"price": 10.0, "change_pct": 3.0, "provider_timestamp": "2026-05-18T01:59:59Z"}
+        for payload in payloads:
+            rule = self._create_rule(payload)
+            url = f"/api/v1/alerts/rules/{rule['id']}/test"
+            with patch("src.agent.events.EventMonitor._get_realtime_quote", new_callable=AsyncMock) as fetch:
+                fetch.return_value = good
+                self.assertTrue(self.client.post(url).json()["triggered"])
+                for overrides in [
+                    {"provider_timestamp": None, "fetched_at": good["provider_timestamp"]},
+                    {"provider_timestamp": "2026-05-18T09:49:59+08:00"},
+                    {"provider_timestamp": "2026-05-18T10:00:01+08:00"},
+                    {"provider_timestamp": "2026-05-18"},
+                    {"provider_timestamp": "bad", "quote_time": good["provider_timestamp"]},
+                    {"is_stale": True}, {"data_quality": "unavailable"},
+                    {"price": float("inf"), "change_pct": float("inf")},
+                ]:
+                    fetch.return_value = {**good, **overrides}
+                    body = self.client.post(url).json()
+                    self.assertEqual(body["skipped_count"], 1, body)
+                    self.assertFalse(body["triggered"])
+                for stamp in ["2026-05-18T12:10:00+08:00", "2026-05-17T10:00:00+08:00", "2026-05-18T16:00:00+08:00"]:
+                    with market_clock(stamp):
+                        fetch.return_value = {**good, "provider_timestamp": stamp}
+                        self.assertEqual(self.client.post(url).json()["skipped_count"], 1)
 
     def test_dry_run_volume_spike_uses_mocked_daily_data(self) -> None:
         rule = self._create_rule(
@@ -680,7 +742,7 @@ class AlertApiTestCase(unittest.TestCase):
                 "parameters": {"multiplier": 2.5},
             }
         )
-        df = pd.DataFrame({"volume": [100.0] * 19 + [300.0]})
+        df = pd.DataFrame({"date": pd.bdate_range(end="2026-05-15", periods=5), "volume": [100.0] * 4 + [500.0]})
         manager = MagicMock()
         manager.get_daily_data.return_value = (df, "unit-test")
 
@@ -781,6 +843,32 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertEqual(error_resp.json()["status"], "evaluation_error")
         self.assertNotIn("secret-token", error_resp.json()["message"])
         self.assertEqual(manager.get_daily_data.call_count, 3)
+
+
+    def test_closed_bars_use_exchange_time_and_normalize_before_evaluation(self):
+        rule = self._create_rule({"alert_type": "ma_price_cross", "parameters": {"window": 2}})
+        manager = MagicMock()
+        url = f"/api/v1/alerts/rules/{rule['id']}/test"
+        rows = [(20260513, 10), (20260514, 9), (20260515, 12), (20260518, 8)]
+        with patch("data_provider.DataFetcherManager", return_value=manager):
+            for ordered in [rows, rows[::-1], [rows[3], rows[1], rows[2], rows[0], rows[1]]]:
+                manager.get_daily_data.return_value = (pd.DataFrame(ordered, columns=["date", "close"]), "fixture")
+                body = self.client.post(url).json()
+                self.assertTrue(body["triggered"], body)
+                self.assertEqual(body["observed_value"], 12)
+                with market_clock("2026-05-18T07:00:00+00:00"):
+                    closed = self.client.post(url).json()
+                    self.assertFalse(closed["triggered"], closed)
+                    self.assertEqual(closed["observed_value"], 8)
+
+            with patch("src.core.trading_calendar._XCALS_AVAILABLE", False):
+                self.assertEqual(self.client.post(url).json()["degraded_count"], 1)
+            for bad in [rows + [(20260515, 6)], rows[:-2], rows[1:2] + rows[:1] + [rows[-1]],
+                        rows + [(20260519, 10)], rows[:2] + [(20260515, float("inf"))]]:
+                manager.get_daily_data.return_value = (pd.DataFrame(bad, columns=["date", "close"]), "fixture")
+                body = self.client.post(url).json()
+                self.assertEqual(body["degraded_count"], 1, body)
+                self.assertFalse(body["triggered"])
 
     def test_dry_run_missing_data_returns_not_triggered(self) -> None:
         rule = self._create_rule()

@@ -222,60 +222,61 @@ class DiscordSender:
         if verify is not None:
             request_kwargs['verify'] = verify
 
-        for attempt in range(1, DISCORD_MAX_RETRIES + 1):
+        # The inbox owns retries for registered alerts and daily briefs. After
+        # a lost ACK another POST could duplicate an already stored message.
+        managed = getattr(self, "_durable_delivery", False)
+        if managed:
+            request_kwargs["allow_redirects"] = False
+        max_attempts = 1 if managed else DISCORD_MAX_RETRIES
+        for attempt in range(1, max_attempts + 1):
             try:
                 response = requests.post(url, **request_kwargs)
             except requests.exceptions.RequestException as e:
-                if attempt < DISCORD_MAX_RETRIES:
+                if attempt < max_attempts:
                     delay = 2 ** attempt
                     logger.warning(
                         "Discord %s 请求异常（%d/%d）：%s，%s 秒后重试",
                         channel_name,
                         attempt,
-                        DISCORD_MAX_RETRIES,
-                        e,
+                        max_attempts,
+                        type(e).__name__,
                         delay,
                     )
                     time.sleep(delay)
                     continue
-                logger.error("Discord %s 请求重试后仍失败: %s", channel_name, e)
+                logger.error("Discord %s 请求异常: %s", channel_name, type(e).__name__)
                 return False
 
             if response.status_code in success_statuses:
                 logger.info("Discord %s 消息发送成功", channel_name)
                 return True
 
-            if response.status_code == 429 and attempt < DISCORD_MAX_RETRIES:
+            if response.status_code == 429 and attempt < max_attempts:
                 retry_after = self._get_retry_after_seconds(response, attempt)
                 logger.warning(
                     "Discord %s 触发限流，%s 秒后重试（%d/%d）",
                     channel_name,
                     retry_after,
                     attempt,
-                    DISCORD_MAX_RETRIES,
+                    max_attempts,
                 )
                 time.sleep(retry_after)
                 continue
 
-            if response.status_code >= 500 and attempt < DISCORD_MAX_RETRIES:
+            if response.status_code >= 500 and attempt < max_attempts:
                 delay = 2 ** attempt
                 logger.warning(
                     "Discord %s 服务端错误 HTTP %s（%d/%d），%s 秒后重试",
                     channel_name,
                     response.status_code,
                     attempt,
-                    DISCORD_MAX_RETRIES,
+                    max_attempts,
                     delay,
                 )
                 time.sleep(delay)
                 continue
 
-            logger.error(
-                "Discord %s 发送失败: %s %s",
-                channel_name,
-                response.status_code,
-                response.text,
-            )
+            logger.error("Discord %s 发送失败: HTTP %s", channel_name, response.status_code)
             return False
 
         return False

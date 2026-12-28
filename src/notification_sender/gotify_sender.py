@@ -102,13 +102,14 @@ class GotifySender:
                 headers=headers,
                 timeout=timeout_seconds or 10,
                 verify=self._webhook_verify_ssl,
+                # Never forward the app key or message to a redirect target.
+                allow_redirects=False,
             )
             if 200 <= response.status_code < 300:
                 logger.info("Gotify 消息发送成功")
                 return True
 
             logger.error("Gotify 请求失败: HTTP %s", response.status_code)
-            logger.debug("Gotify 响应内容: %s", response.text)
             return False
         except requests.exceptions.Timeout:
             logger.error("发送 Gotify 消息失败: 请求超时")

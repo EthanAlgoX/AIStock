@@ -245,11 +245,22 @@ def evaluate_portfolio_risk_alert(
         return _evaluate_price_stale(rule, snapshot)
 
     report = risk.get_risk_report(account_id=account_id, cost_method="fifo")
+    block = report.get(rule.alert_type.removeprefix("portfolio_")) or {}
+    if block.get("available") is False:
+        return _skip_unverified_risk(rule, report, block)
     if rule.alert_type == "portfolio_stop_loss":
         return _evaluate_stop_loss(rule, report)
+    if "fx_unverified" in (report.get("limitations") or []) or report.get("fx_stale"):
+        return _skip_unverified_risk(rule, report, {**block, "reason": "fx_unverified"})
     if rule.alert_type == "portfolio_concentration":
         return _evaluate_concentration(rule, report)
     if rule.alert_type == "portfolio_drawdown":
+        # A breach on verified days is meaningful. A gap cannot establish
+        # that an earlier breach has cleared, even with other valid days.
+        if block.get("fx_stale") and not (
+            block.get("available") is True and block.get("excluded_days") and block.get("alert")
+        ):
+            return _skip_unverified_risk(rule, report, {**block, "reason": "fx_unverified"})
         return _evaluate_drawdown(rule, report)
 
     return _portfolio_result(
@@ -393,6 +404,22 @@ def _positive_int_target(value: Any) -> int:
     return account_id
 
 
+def _skip_unverified_risk(rule: PortfolioRiskAlert, report: Dict[str, Any], block: Dict[str, Any]) -> Dict[str, Any]:
+    diagnostics = _base_diagnostics(report)
+    fx_issue = block.get("reason") == "fx_unverified"
+    diagnostics.update(data_available=False, price_stale=not fx_issue,
+                       fx_stale=fx_issue or diagnostics["fx_stale"],
+                       reason="fx_unverified" if fx_issue else "price_unverified",
+                       unverified_count=(report.get("stop_loss") or {}).get("unverified_count", 0),
+                       excluded_days=block.get("excluded_days", 0))
+    missing = "FX rates" if fx_issue else "prices"
+    return _portfolio_result(
+        rule, triggered=False, observed_value=None, threshold=None, record_status="skipped",
+        message=f"{_display_account(report)} {missing} missing or stale; risk check skipped",
+        diagnostics=diagnostics,
+    )
+
+
 def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dict[str, Any]:
     mode = str(rule.parameters.get("mode") or "near")
     stop_loss = report.get("stop_loss") or {}
@@ -403,6 +430,11 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
     else:
         affected = items
         triggered = bool(stop_loss.get("near_alert")) and bool(affected)
+
+    # A valid loss still warrants an alert. Incomplete coverage cannot
+    # support the opposite claim that no holding has reached its threshold.
+    if not triggered and stop_loss.get("unverified_count"):
+        return _skip_unverified_risk(rule, report, stop_loss)
 
     threshold_key = "stop_loss_alert_pct" if mode == "breach" else "stop_loss_near_ratio"
     threshold = _threshold(report, threshold_key)
@@ -417,6 +449,7 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
         "mode": mode,
         "near_count": stop_loss.get("near_count", 0),
         "triggered_count": stop_loss.get("triggered_count", 0),
+        "unverified_count": stop_loss.get("unverified_count", 0),
     })
     message = (
         f"{_display_account(report)} stop-loss {mode}: {len(affected)} affected symbols"

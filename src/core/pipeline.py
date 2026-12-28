@@ -228,6 +228,7 @@ class StockAnalysisPipeline:
         daily_market_context_enabled: Optional[bool] = None,
         daily_market_context_allow_generate: bool = True,
         context_only: bool = False,
+        analyzer_override: Optional[GeminiAnalyzer] = None,
     ):
         """
         初始化调度器
@@ -265,7 +266,9 @@ class StockAnalysisPipeline:
         self.fetcher_manager = DataFetcherManager()
         # 不再单独创建 akshare_fetcher，统一使用 fetcher_manager 获取增强数据
         self.trend_analyzer = StockTrendAnalyzer()  # 技术分析器
-        self.analyzer = None if context_only else GeminiAnalyzer(config=self.config, skills=self.analysis_skills)
+        self.analyzer = None if context_only else analyzer_override
+        if not context_only and self.analyzer is None:
+            self.analyzer = GeminiAnalyzer(config=self.config, skills=self.analysis_skills)
         self.notifier = None if context_only else NotificationService(source_message=source_message)
         self.market_structure_service = MarketStructureService(fetcher_manager=self.fetcher_manager)
         self.market_hotspot_service: Optional[MarketHotspotService] = None

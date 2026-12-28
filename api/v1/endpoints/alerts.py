@@ -32,15 +32,19 @@ router = APIRouter()
 
 
 @router.get("/status")
-def alert_status(request: Request):
+def alert_status(
+    request: Request, include_coverage: bool = False,
+    target: Optional[str] = Query(default=None, max_length=64),
+):
     """Expose readiness and channel identifiers, never channel credentials."""
     from src.config import get_config
     from src.notification import NotificationService
+    from src.services.alert_coverage import recent_gaps
 
     config = get_config()
     notifier = NotificationService()
     poller = getattr(request.app.state, "alert_poller", None)
-    return {
+    response = {
         "enabled": config.agent_event_monitor_enabled,
         "interval_minutes": config.agent_event_monitor_interval_minutes,
         "worker": poller.status() if poller else {"running": False, "last_checked_at": None, "last_error": None},
@@ -48,6 +52,9 @@ def alert_status(request: Request):
         "channels": [ch.value for ch in notifier.get_channels_for_route("alert")],
         "configured_channels": [ch.value for ch in notifier.get_available_channels()],
     }
+    if include_coverage:
+        response["coverage_gaps"] = recent_gaps(AlertService().db, target=target)
+    return response
 
 
 def _bad_request(exc: Exception, *, error: str = "validation_error") -> HTTPException:
@@ -279,3 +286,38 @@ def list_notifications(
         )
     except Exception as exc:
         raise _internal_error("List alert notifications failed", exc)
+
+
+def _delivery_monitor(request: Request) -> dict[str, bool]:
+    """An idle polling thread can be alive while checks are disabled."""
+    from src.config import get_config
+
+    poller = getattr(request.app.state, "alert_poller", None)
+    return {
+        "monitorEnabled": get_config().agent_event_monitor_enabled,
+        "webWorkerRunning": bool(poller and poller.status()["running"]),
+    }
+
+
+@router.get("/inbox")
+def list_inbox(request: Request, before: Optional[int] = Query(None, ge=1), limit: int = Query(30, ge=1, le=100)):
+    """Account-scoped inbox. Delivery credentials and configuration are never returned."""
+    from src.services.alert_delivery import inbox
+    return {**inbox(AlertService().db, before=before, limit=limit), **_delivery_monitor(request)}
+
+
+@router.post("/inbox/{message_id}/read")
+def mark_inbox_read(message_id: int):
+    from src.services.alert_delivery import mark_read
+    if not mark_read(AlertService().db, message_id):
+        raise HTTPException(404, detail="Message not found")
+    return {"read": True}
+
+
+@router.post("/deliveries/{delivery_id}/retry", status_code=202)
+def retry_alert_delivery(request: Request, delivery_id: int, attempt: int = Query(..., ge=1), confirm_unknown: bool = False):
+    from src.services.alert_delivery import requeue
+    monitor = _delivery_monitor(request)
+    if not requeue(AlertService().db, delivery_id, attempt, confirm_unknown):
+        raise HTTPException(409, detail="Delivery changed, expired or requires confirmation")
+    return {"state": "queued", **monitor}

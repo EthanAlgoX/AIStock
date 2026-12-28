@@ -22,12 +22,20 @@ describe('index.html theme bootstrap', () => {
       classList: { remove: (...values: string[]) => values.forEach(value => classes.delete(value)), add: (value: string) => classes.add(value) },
       style: { colorScheme: '' },
     };
-    runInNewContext(script!, {
-      document: { documentElement: root },
-      localStorage: { getItem: (key: string) => key === 'theme' ? stored : null },
-      window: { matchMedia: () => ({ matches: systemDark }) },
-    });
-    expect([...classes]).toEqual([expected]);
-    expect(root.style.colorScheme).toBe(expected);
+    for (const pathname of ['/', '/device']) {
+      const manifest = { href: '/manifest.webmanifest' };
+      runInNewContext(script!, {
+        location: { pathname },
+        document: {
+          documentElement: root,
+          querySelector: (selector: string) => selector === 'link[rel="manifest"]' ? manifest : null,
+        },
+        localStorage: { getItem: (key: string) => key === 'theme' ? stored : null },
+        window: { matchMedia: () => ({ matches: systemDark }) },
+      });
+      expect(manifest.href).toBe(pathname === '/device' ? '/device.webmanifest' : '/manifest.webmanifest');
+      expect([...classes]).toEqual([expected]);
+      expect(root.style.colorScheme).toBe(expected);
+    }
   });
 });

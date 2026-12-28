@@ -1,4 +1,6 @@
 import apiClient from "./index";
+import { getParsedApiError } from "./error";
+import { forgetReceipt, rememberReceipt, UnconfirmedRun } from "../utils/runReceipt";
 import type { AgentCapabilityBindings } from "../types/capabilities";
 
 export type WorkspaceSkill = { id: string; name: string; description: string; category: string; instructions: string; version: number; builtIn: boolean; enabled: boolean };
@@ -95,7 +97,36 @@ export const workspaceApi = {
   async updateTask(id:string,payload:Partial<WorkspaceTask> & {expectedVersion?:number; requireUnscheduled?:boolean}) { const { data } = await apiClient.patch<WorkspaceTask>(`${root}/tasks/${id}`,payload); return data; },
   async listTasks(kind?:WorkspaceTaskKind) { const { data } = await apiClient.get<WorkspaceTask[]>(`${root}/tasks`,{params:{kind}}); return data; },
   async deleteTask(id:string) { await apiClient.delete(`${root}/tasks/${id}`); },
-  async runTask(id:string) { const { data } = await apiClient.post<WorkspaceRun>(`${root}/tasks/${id}/runs`,{triggerType:"manual"}); return data; },
+  async runTask(id:string, executionModel?: string, expectedVersion?: number, kind?: WorkspaceTaskKind) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const clientRequestId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    if (kind) rememberReceipt(kind, clientRequestId);
+    try {
+      const { data } = await apiClient.post<WorkspaceRun>(`${root}/tasks/${id}/runs`, {
+        triggerType: "manual", clientRequestId, executionModel, expectedVersion,
+      });
+      if (kind) forgetReceipt(kind, clientRequestId);
+      return data;
+    } catch (error) {
+      const status = getParsedApiError(error).status;
+      if (status && status >= 400 && status < 500 && status !== 408) {
+        if (kind) forgetReceipt(kind, clientRequestId);
+        throw error;
+      }
+      // A lost response is ambiguous. Query the exact command and never POST it again.
+      try {
+        const data = await workspaceApi.getRunReceipt(clientRequestId);
+        if (kind) forgetReceipt(kind, clientRequestId);
+        return data;
+      } catch {
+        throw new UnconfirmedRun(clientRequestId);
+      }
+    }
+  },
+  async getRunReceipt(id:string): Promise<WorkspaceRun> {
+    const { data } = await apiClient.get<WorkspaceRun>(`${root}/runs/receipts/${encodeURIComponent(id)}`);
+    return data;
+  },
   async runHistory(params: { kind?:string; status?:string; query?:string; stock?:string; market?:string; start?:string; end?:string; offset?:number; limit?:number } = {}) { const { data } = await apiClient.get<{ items:WorkspaceRun[]; total:number; statusCounts:Record<string,number> }>(`${root}/run-history`, {params}); return data; },
   async listRuns(kind?:WorkspaceTaskKind) { const { data } = await apiClient.get<WorkspaceRun[]>(`${root}/runs`,{params:{kind}}); return data; },
   async getRun(id:string) { const { data } = await apiClient.get<WorkspaceRun>(`${root}/runs/${id}`); return data; },

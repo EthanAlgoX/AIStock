@@ -161,6 +161,9 @@ class TaskUpdateRequest(WorkspaceModel):
 
 
 class RunCreateRequest(WorkspaceModel):
+    clientRequestId: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{16,64}$")
+    expectedVersion: Optional[int] = Field(None, strict=True, ge=1)
+    executionModel: Optional[str] = Field(None, pattern=r"^(?:gpt-|o[0-9]|codex-)[a-z0-9._-]{0,88}$")
     triggerType: Literal["manual", "schedule", "retry"] = "manual"
 
 

@@ -1,13 +1,15 @@
+import InboxDevices from '../components/settings/InboxDevices';
 import { useUiLiteral } from '../hooks/useUiLiteral';
 import { withUiLanguages } from '../i18n/localize';
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import { Database, KeyRound, RotateCcw, Save, ServerCog, Sparkles } from 'lucide-react';
+import { Bot, Database, KeyRound, RotateCcw, Save, ServerCog, Sparkles } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth, useSystemConfig } from '../hooks';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { ApiErrorAlert, AppPage, Button, InlineAlert, PageHeader } from '../components/common';
 import {
+  AgentBackendStatusPanel,
   AuthSettingsCard,
   ChangePasswordCard,
   GenerationBackendStatusPanel,
@@ -20,7 +22,7 @@ import {
 } from '../components/settings';
 import { cn } from '../utils/cn';
 
-type PlatformSettingsTab = 'model' | 'system' | 'notifications';
+type PlatformSettingsTab = 'agent' | 'model' | 'system' | 'notifications';
 type NotificationChannelChoice = 'feishu' | 'email' | 'wechat' | 'dingtalk' | 'telegram' | 'slack' | 'discord' | 'custom' | 'mobile';
 
 const NOTIFICATION_CHANNEL_CHOICES: Array<{ id: NotificationChannelChoice; zh: string; en: string; prefixes: string[] }> = [
@@ -34,6 +36,9 @@ const NOTIFICATION_CHANNEL_CHOICES: Array<{ id: NotificationChannelChoice; zh: s
   withUiLanguages({ id: 'custom', zh: '自定义 Webhook', en: 'Custom webhook', prefixes: ['CUSTOM_WEBHOOK_'] }),
   withUiLanguages({ id: 'mobile', zh: '手机推送', en: 'Mobile push', prefixes: ['PUSHPLUS_', 'PUSHOVER_', 'NTFY_', 'GOTIFY_', 'SERVERCHAN'] }),
 ];
+
+const AGENT_KEYS = ['AGENT_BACKEND', 'AGENT_MODE', 'AGENT_ARCH', 'AGENT_ORCHESTRATOR_TIMEOUT_S'];
+const EXTERNAL_AGENT_KEYS = ['AGENT_RUNTIME_API_BASE', 'AGENT_RUNTIME_API_KEY'];
 
 const PLATFORM_SYSTEM_KEYS = new Set([
   'HTTP_PROXY',
@@ -56,6 +61,14 @@ const TAB_ITEMS: Array<{
   descriptionZh: string;
   descriptionEn: string;
 }> = [
+  {
+    id: 'agent',
+    icon: Bot,
+    titleZh: 'Agent 接入',
+    titleEn: 'Agent connections',
+    descriptionZh: '选择投研助理使用的后端，核对当前主机的连接和可用范围。',
+    descriptionEn: 'Choose the assistant backend and verify its connection on this host.',
+  },
   { id: 'notifications', icon: ServerCog, titleZh: '通知与告警', titleEn: 'Notifications & alerts', descriptionZh: '渠道凭据、告警路由与检查频率', descriptionEn: 'Channel credentials, alert routing and polling' },
   {
     id: 'model',
@@ -78,10 +91,10 @@ const TAB_ITEMS: Array<{
 const PlatformSettingsPage: React.FC = () => {
   const uiLiteral = useUiLiteral();
   const { localize } = useUiLanguage();
-  const { passwordChangeable } = useAuth();
+  const { passwordChangeable, deploymentMode, loggedIn, role } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const openChannels = searchParams.get('setup') === 'channels';
-  const requestedTab = searchParams.get('tab');
+  const requestedTab = searchParams.get('tab') ?? (searchParams.get('category') === 'agent' ? 'agent' : null);
   const activeTab: PlatformSettingsTab = TAB_ITEMS.some(item => item.id === requestedTab)
     ? requestedTab as PlatformSettingsTab : 'model';
   const selectedTab = TAB_ITEMS.find(item => item.id === activeTab)!;
@@ -102,7 +115,7 @@ const PlatformSettingsPage: React.FC = () => {
     dirtyCount,
     toast,
     clearToast,
-    isLoading,
+    isLoading: fetchingConfig,
     isSaving,
     loadError,
     saveError,
@@ -115,6 +128,10 @@ const PlatformSettingsPage: React.FC = () => {
     getChangedItems,
     refreshAfterExternalSave,
   } = useSystemConfig();
+
+  // load() starts in an effect. Mounting the pairing form before that effect
+  // would discard any input when the loading view replaces the form.
+  const isLoading = fetchingConfig || (!configVersion && !loadError);
 
   useEffect(() => {
     if (!openChannels || activeTab !== 'model' || isLoading || loadError) return;
@@ -150,7 +167,17 @@ const PlatformSettingsPage: React.FC = () => {
     () => (itemsByCategory.system ?? []).filter((item) => PLATFORM_SYSTEM_KEYS.has(item.key)),
     [itemsByCategory.system],
   );
+  const agentItems = new Map((itemsByCategory.agent ?? []).map(item => [item.key, item]));
+  const backend = agentItems.get('AGENT_BACKEND')?.value.trim().toLowerCase() || 'auto';
+  const agentArch = agentItems.get('AGENT_ARCH')?.value.trim().toLowerCase() || 'single';
+  const agentKeys = backend === 'external_runtime' ? [...AGENT_KEYS, ...EXTERNAL_AGENT_KEYS] : AGENT_KEYS;
+  const agentFields = agentKeys.flatMap(key => {
+    const item = agentItems.get(key);
+    return item ? [item] : [];
+  });
+  const agentDraft = getChangedItems().filter(item => agentKeys.includes(item.key));
   const tabCounts = {
+    agent: agentFields.length,
     model: modelItems.length,
     system: systemItems.length,
     notifications: new Set([...notificationItems, ...alertItems].map(item => item.key)).size,
@@ -244,6 +271,28 @@ const PlatformSettingsPage: React.FC = () => {
                 </p>
                 <SettingsLoading />
               </div>
+            ) : activeTab === 'agent' ? (
+              <SettingsSectionCard
+                title={localize('投研助理连接', 'Research assistant connection')}
+                description={localize('修改后可预览兼容性。保存后，投研助理会使用新配置。', 'Preview compatibility before saving. Changes apply to the assistant after saving.')}
+              >
+                {agentFields.map(item => <SettingsField key={item.key} item={item} value={item.value}
+                  disabled={isSaving} onChange={setDraftValue} issues={issueByKey[item.key]} />)}
+                {agentItems.has('AGENT_BACKEND') && (
+                  <AgentBackendStatusPanel
+                    items={agentDraft}
+                    selectedBackend={backend}
+                    agentArch={agentArch}
+                    maskToken={maskToken}
+                    disabled={isSaving}
+                    onUseSingleAgent={() => setDraftValue('AGENT_ARCH', 'single')}
+                    onEnableAgentMode={() => setDraftValue('AGENT_MODE', 'true')}
+                  />
+                )}
+                <Link className="mt-4 inline-flex min-h-11 items-center text-sm text-primary hover:underline" to="/overview">
+                  {localize('返回投研助理', 'Return to assistant')}
+                </Link>
+              </SettingsSectionCard>
             ) : activeTab === 'notifications' ? (
               <SettingsSectionCard title={localize(uiLiteral('通知渠道与告警'), 'Notification channels & alerts')} description={localize(uiLiteral('先选择一个通知渠道并完成其最小配置，再测试发送；报告与告警最后再决定走哪些已启用渠道。'), 'Choose one channel and complete its minimum setup, then test it. Choose which enabled channels receive reports and alerts last.')}>
                 <Link to="/alerts" className="inline-block min-h-11 py-2 text-primary">{localize(uiLiteral('管理股票告警'), 'Manage stock alerts')}</Link>
@@ -306,6 +355,7 @@ const PlatformSettingsPage: React.FC = () => {
             ) : (
               <>
                 <AuthSettingsCard />
+                {deploymentMode === 'server' && loggedIn && role === 'admin' ? <InboxDevices /> : null}
                 {passwordChangeable ? <ChangePasswordCard /> : null}
                 <SettingsSectionCard
                   title={localize(uiLiteral('部署与诊断'), 'Deployment & diagnostics')}

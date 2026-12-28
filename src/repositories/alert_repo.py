@@ -47,9 +47,15 @@ class AlertRepository:
             ).scalar_one_or_none()
             if row is None:
                 return None
+            # A new threshold, recipient, or reactivation must not inherit
+            # an earlier rule's cooldown. A rename alone is not a new signal.
+            changed = any(key != "name" and getattr(row, key) != value
+                          for key, value in fields.items())
             for key, value in fields.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now()
+            if changed:
+                session.execute(delete(AlertCooldownRecord).where(AlertCooldownRecord.rule_id == rule_id))
             session.commit()
             session.refresh(row)
             return row
@@ -57,6 +63,8 @@ class AlertRepository:
     def delete_rule(self, rule_id: int) -> bool:
         with self.db.get_session() as session:
             result = session.execute(delete(AlertRuleRecord).where(AlertRuleRecord.id == rule_id))
+            # SQLite may reuse the highest deleted integer ID.
+            session.execute(delete(AlertCooldownRecord).where(AlertCooldownRecord.rule_id == rule_id))
             session.commit()
             return bool(result.rowcount)
 
@@ -135,13 +143,28 @@ class AlertRepository:
                 "create_trigger_if_absent requires triggered status, rule_id, and data_timestamp"
             )
 
-        with self.db.get_session() as session:
+        with self.db.session_scope() as session:
+            row, created = self.add_trigger(session, fields)
+            session.expunge(row)
+            return row, created
+
+    @staticmethod
+    def add_trigger(session, fields):
+        """Allow the caller to commit an observation, signal and delivery atomically."""
+        rule_id = fields.get("rule_id")
+        data_timestamp = fields.get("data_timestamp")
+        if fields.get("status") == "triggered" and rule_id and data_timestamp is not None:
             query = select(AlertTriggerRecord).where(
                 AlertTriggerRecord.rule_id == rule_id,
                 AlertTriggerRecord.target == fields.get("target"),
                 AlertTriggerRecord.status == "triggered",
                 AlertTriggerRecord.data_timestamp == data_timestamp,
             )
+            # Replaying a tick after editing the rule needs its own evidence;
+            # otherwise the inbox points at a trigger with the old threshold.
+            rule = session.get(AlertRuleRecord, rule_id)
+            if rule is not None and rule.updated_at is not None:
+                query = query.where(AlertTriggerRecord.triggered_at >= rule.updated_at)
             data_source = fields.get("data_source")
             if data_source is None:
                 query = query.where(AlertTriggerRecord.data_source.is_(None))
@@ -154,11 +177,10 @@ class AlertRepository:
             if existing is not None:
                 return existing, False
 
-            row = AlertTriggerRecord(**fields)
-            session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row, True
+        row = AlertTriggerRecord(**fields)
+        session.add(row)
+        session.flush()
+        return row, True
 
     @staticmethod
     def _validate_trigger_fields(fields: Dict[str, Any]) -> None:

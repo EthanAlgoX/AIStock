@@ -1,5 +1,6 @@
 import type React from "react";
 import { useState } from "react";
+import { InstallApp } from "./WebAppControls";
 import { LogOut } from "lucide-react";
 import { NavLink } from "react-router-dom";
 import { useAuth } from "../../contexts/AuthContext";
@@ -64,6 +65,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           </section>
         ))}
       </nav>
+      {!collapsed && <InstallApp />}
       {authEnabled ? (
         <div className="workspace-navigation-footer">
           <button type="button" aria-label={t("layout.logout")} onClick={() => setShowLogoutConfirm(true)} className="workspace-nav-link w-full">
