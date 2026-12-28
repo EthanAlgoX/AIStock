@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 334" width="1200" height="334" role="img" aria-labelledby="title desc">
+  <title id="title">AI Stock · Personal Agent</title>
+  <desc id="desc">A magnifier over a price chart, a research note and an orange bookmark.</desc>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#171b22"/><stop offset=".63" stop-color="#20252d"/><stop offset="1" stop-color="#34373d"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" x2=".55" y1="0" y2="1">
+      <stop stop-color="#fffaf1"/><stop offset="1" stop-color="#ede6d7"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#ffe9cb"/><stop offset=".22" stop-color="#c5b8a4"/><stop offset=".45" stop-color="#fff9eb"/><stop offset="1" stop-color="#998f83"/>
+    </linearGradient>
+    <linearGradient id="handle" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ff8666"/><stop offset=".37" stop-color="#f45937"/><stop offset="1" stop-color="#bc341d"/>
+    </linearGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M0 44V0H44" fill="none" stroke="#d3c8b4" stroke-opacity=".19"/>
+      <circle r="1.6" fill="#e7dac0" opacity=".32"/>
+    </pattern>
+    <pattern id="plot" width="33" height="31" patternUnits="userSpaceOnUse">
+      <path d="M0 31V0H33" stroke="#a89c85" stroke-opacity=".45" fill="none"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="334" rx="22"/></clipPath>
+    <clipPath id="lens"><circle cx="942" cy="153" r="82"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="334" fill="url(#ink)"/>
+    <path d="M528 0H1200V334H528Z" fill="url(#grid)"/>
+    <g fill="none" stroke="#e5ddca" opacity=".13">
+      <circle cx="915" cy="156" r="277"/><circle cx="915" cy="156" r="250"/>
+      <circle cx="915" cy="156" r="218" stroke-dasharray="3 8"/>
+    </g>
+    <g fill="none" stroke="#ff7956" stroke-width="2">
+      <path d="M485 229L543 219 582 173 625 182 692 111 742 122M1033 162L1094 105 1137 125 1224 29" opacity=".8"/>
+      <g fill="#242831"><circle cx="582" cy="173" r="5"/><circle cx="1094" cy="105" r="5"/></g>
+    </g>
+    <g transform="translate(74 90)">
+      <rect width="100" height="100" rx="25" fill="#f65a39"/>
+      <path d="M23 72H77M26 56V45M42 56V28M58 56V39M74 56V33" fill="none" stroke="#fff7e8" stroke-width="7" stroke-linecap="round"/>
+      <circle cx="74" cy="22" r="4.5" fill="#fff7e8"/>
+    </g>
+    <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif">
+      <text x="200" y="176" font-size="103" font-weight="700" letter-spacing="-4" fill="#fff9ee">AI Stock</text>
+      <text x="79" y="248" font-size="26" font-weight="600" letter-spacing="7.8" fill="#f4ecdb">PERSONAL AGENT</text>
+    </g>
+    <g transform="rotate(10 877 212)">
+      <rect x="722" y="58" width="355" height="306" rx="14" fill="#11151a" opacity=".54"/>
+      <rect x="716" y="43" width="355" height="306" rx="14" fill="#c5bbab"/>
+      <path d="M1031 43V26Q1031 20 1025 20H965Q959 20 959 26V43" fill="#f76541"/>
+    </g>
+    <g transform="rotate(-9 812 192)">
+      <rect x="680" y="47" width="328" height="331" rx="15" opacity=".26"/>
+      <rect x="671" y="37" width="328" height="331" rx="15" fill="url(#paper)"/>
+      <rect x="699" y="64" width="24" height="10" rx="5" fill="#e55331"/>
+      <path d="M742 69H808" stroke="#44464a" stroke-width="9" stroke-linecap="round"/>
+      <path d="M699 91H975M699 245H975" stroke="#b4a992" stroke-width="1.5"/>
+      <rect x="699" y="101" width="270" height="137" fill="url(#plot)"/>
+      <g stroke="#242831" stroke-width="2.6">
+        <path d="M711 184V220M731 160V206M751 166V212M771 147V197M791 129V174M811 137V184M831 129V167M851 105V154"/>
+        <path d="M706 192h10v19h-10zm20-22h10v22h-10zm40-12h10v25h-10zm20-17h10v10h-10zm40-4h10v14h-10zm20-19h10v19h-10z" fill="#242831"/>
+        <path d="M746 174h10v22h-10zm60-29h10v24h-10z" fill="#fff8e9"/>
+      </g>
+      <path d="M699 215Q721 214 746 202T788 180T820 172T865 148" stroke="#e85834" stroke-width="3.5" fill="none"/>
+      <g stroke="#bfb5a3" stroke-width="6" stroke-linecap="round"><path d="M704 270H864M704 290H824M704 310H846"/></g>
+      <path d="M928 263V329L946 315 964 329V263" fill="#ee5a38"/>
+    </g>
+    <circle cx="949" cy="166" r="98" fill="#15181d" opacity=".23"/>
+    <g transform="translate(942 153) rotate(41)">
+      <rect x="81" y="-13" width="60" height="26" rx="6" fill="url(#rim)"/>
+      <rect x="111" y="-21" width="171" height="42" rx="19" fill="#0f1119" opacity=".38" transform="translate(6 7)"/>
+      <rect x="117" y="-21" width="163" height="42" rx="19" fill="url(#handle)"/>
+      <rect x="112" y="-21" width="20" height="42" rx="4" fill="#23262c" stroke="#c8bdae" stroke-width="2"/>
+      <path d="M146 -12H258" stroke="#ffab91" stroke-width="3" stroke-linecap="round" opacity=".72"/>
+    </g>
+    <circle cx="942" cy="153" r="99" fill="url(#rim)" stroke="#2d3135" stroke-width="3"/>
+    <circle cx="942" cy="153" r="92" fill="#242930"/>
+    <g clip-path="url(#lens)">
+      <rect x="850" y="66" width="184" height="175" fill="#fff9ed"/>
+      <g transform="rotate(-9 942 153)">
+        <rect x="837" y="50" width="211" height="212" fill="url(#plot)"/>
+        <path d="M878 135V218M911 110V193M944 85V158M978 95V176M1011 72V143" stroke="#272b31" stroke-width="4"/>
+        <path fill="#272b31" d="M868 151h20v40h-20zm33-26h20v43h-20zm33-14h20v21h-20zm67-17h20v30h-20z"/>
+        <path d="M968 113h20v39h-20z" stroke="#272b31" stroke-width="4" fill="#fff9ed"/>
+        <path d="M849 223C903 218 908 186 948 179S1008 167 1031 120" fill="none" stroke="#f15a35" stroke-width="6"/>
+        <circle cx="948" cy="179" r="9" fill="#f15a35" stroke="#fff9ed" stroke-width="3"/>
+      </g>
+      <path d="M865 89L929 65 861 193Z" fill="white" opacity=".36"/>
+    </g>
+    <circle cx="942" cy="153" r="82" stroke="#f8edd7" stroke-width="2" fill="none"/>
+  </g>
+</svg>

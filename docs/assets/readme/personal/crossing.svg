@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 304" width="1000" height="304" role="img" aria-labelledby="title desc">
+  <title id="title">CNY 135</title>
+  <desc id="desc">132, 134, 136, 137. One alert when the price first passes 135.</desc>
+  <defs>
+    <linearGradient id="fill" x2="0" y2="1">
+      <stop stop-color="#f77854" stop-opacity=".28"/><stop offset="1" stop-color="#f77854" stop-opacity=".01"/>
+    </linearGradient>
+  </defs>
+  <rect width="1000" height="304" rx="19" fill="#20252d"/>
+  <g fill="none" stroke="#3b4048" stroke-width="1.5">
+    <path d="M126 82H950M126 248H950"/>
+    <path d="M170 47V190M396 47V187M622 74V274M848 132V274" stroke-dasharray="3 6"/>
+  </g>
+  <path d="M170 248L396 176 622 104 848 68V276H170Z" fill="url(#fill)"/>
+  <g fill="#fff9ee" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif" font-size="29" font-weight="600" text-anchor="middle">
+    <text x="70" y="62" fill="#d4d5d9" font-size="21" letter-spacing="2">CNY</text>
+    <rect x="30" y="115" width="82" height="50" rx="10" fill="#ffc79f"/>
+    <text x="71" y="150" fill="#22252c">135</text>
+    <path d="M116 140H950" stroke="#ffc79f" stroke-width="2" stroke-dasharray="8 7"/>
+    <path d="M170 248L396 176 622 104 848 68" fill="none" stroke="#fff2dc" stroke-width="5" stroke-linejoin="round"/>
+    <g fill="#20252d" stroke="#fff2dc" stroke-width="5">
+      <circle cx="170" cy="248" r="9"/><circle cx="396" cy="176" r="9"/><circle cx="848" cy="68" r="9"/>
+    </g>
+    <circle cx="622" cy="104" r="25" fill="#ff704c" opacity=".24"/>
+    <circle cx="622" cy="104" r="13" fill="#ff6b45" stroke="#fff6e7" stroke-width="4"/>
+    <text x="170" y="220">132</text><text x="396" y="224">134</text>
+    <text x="600" y="64" fill="#ff9b78">136</text><text x="848" y="117">137</text>
+    <g transform="translate(635 37)" stroke="#ff9875" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M14 3C8 3 5 8 5 14Q5 20 1 23H27Q23 20 23 14C23 8 20 3 14 3M11 28Q14 31 17 28M14 1V3M0 11Q1 5 5 3M28 11Q27 5 23 3"/>
+    </g>
+  </g>
+</svg>
